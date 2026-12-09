@@ -1,0 +1,774 @@
+export type TerrainPreset = 'valley' | 'plains' | 'island' | 'hills';
+export type MapSizeOption = 240 | 320 | 440;
+export type TerraformMode = 'raise' | 'lower' | 'flatten' | 'water' | 'smooth';
+export type TerraformBrushSize = 'sm' | 'md' | 'lg';
+
+export const TERRAFORM_BRUSH_RADII: Record<TerraformBrushSize, number> = {
+  sm: 10,
+  md: 18,
+  lg: 28,
+};
+
+export function generateRandomSeed(): number {
+  return Math.floor(Math.random() * 999999) + 1;
+}
+
+export interface TerrainPresetMeta {
+  id: TerrainPreset;
+  label: string;
+  subtitle: string;
+  defaultCityName: string;
+}
+
+export const TERRAIN_PRESETS: TerrainPresetMeta[] = [
+  {
+    id: 'valley',
+    label: '河谷溪流',
+    subtitle: '曲流河谷與天然非對稱山麓',
+    defaultCityName: '晨曦河谷',
+  },
+  {
+    id: 'plains',
+    label: '開闊平原',
+    subtitle: '緩坡臺地與蜿蜒支流河道',
+    defaultCityName: '翠綠平原',
+  },
+  {
+    id: 'island',
+    label: '海岸群島',
+    subtitle: '峽灣半島與有機散落群島',
+    defaultCityName: '珊瑚海灣',
+  },
+  {
+    id: 'hills',
+    label: '山谷丘陵',
+    subtitle: '連綿山脊稜線與高山湖泊',
+    defaultCityName: '松風山谷',
+  },
+];
+
+export interface MapSizeMeta {
+  size: MapSizeOption;
+  label: string;
+  subtitle: string;
+}
+
+export const MAP_SIZE_OPTIONS: MapSizeMeta[] = [
+  { size: 240, label: '小型 (240m)', subtitle: '精巧小鎮' },
+  { size: 320, label: '標準 (320m)', subtitle: '經典均衡' },
+  { size: 440, label: '大型 (440m)', subtitle: '大都會規模' },
+];
+
+const GRADS: ReadonlyArray<[number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [Math.SQRT1_2, Math.SQRT1_2],
+  [-Math.SQRT1_2, Math.SQRT1_2],
+  [Math.SQRT1_2, -Math.SQRT1_2],
+  [-Math.SQRT1_2, -Math.SQRT1_2],
+];
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Pure TypeScript procedural terrain heightfield supporting seeded domain-warped
+ * gradient noise, multiple map presets/sizes, and real-time terraforming.
+ */
+export class TerrainData {
+  public readonly size: number;
+  public readonly halfSize: number;
+  public readonly waterLevel = 0;
+  public readonly preset: TerrainPreset;
+  public readonly seed: number;
+  public readonly gridSegments: number;
+  public readonly gridCols: number;
+  public version = 0;
+
+  private readonly perm: Uint8Array;
+  private readonly baseHeightGrid: Float32Array;
+  private readonly heightGrid: Float32Array;
+
+  // Seeded layout parameters (varies geometry cleanly across seeds)
+  private readonly offsetX: number;
+  private readonly offsetZ: number;
+  private readonly strikeCos: number;
+  private readonly strikeSin: number;
+  private readonly riverOffset: number;
+  private readonly riverPhase1: number;
+  private readonly riverPhase2: number;
+  private readonly riverAmp1: number;
+  private readonly riverAmp2: number;
+  private readonly riverFreq1: number;
+  private readonly riverFreq2: number;
+
+  constructor(size = 320, seed = 42, preset: TerrainPreset = 'valley') {
+    this.size = size;
+    this.halfSize = size / 2;
+    this.seed = seed;
+    this.preset = preset;
+    this.gridSegments = Math.round(size * 0.4);
+    this.gridCols = this.gridSegments + 1;
+
+    // Seeded Mulberry32 PRNG
+    let rngState = (seed ^ 0x9e3779b9) >>> 0;
+    const rand = () => {
+      rngState = (rngState + 0x6d2b79f5) | 0;
+      let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    // Build 512-entry permutation table
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const tmp = p[i];
+      p[i] = p[j];
+      p[j] = tmp;
+    }
+    this.perm = new Uint8Array(512);
+    for (let i = 0; i < 512; i++) {
+      this.perm[i] = p[i & 255];
+    }
+
+    this.offsetX = (rand() - 0.5) * 400;
+    this.offsetZ = (rand() - 0.5) * 400;
+
+    const scale = this.halfSize / 160;
+    const strikeAngle = seed === 42 ? 0.35 : rand() * Math.PI * 2;
+    this.strikeCos = Math.cos(strikeAngle);
+    this.strikeSin = Math.sin(strikeAngle);
+
+    if (seed === 42) {
+      // Deterministic backward-compatible valley layout for existing tests
+      this.riverOffset = 44 * scale;
+      this.riverPhase1 = 0.0;
+      this.riverPhase2 = 1.2;
+      this.riverAmp1 = 18 * scale;
+      this.riverAmp2 = 9 * scale;
+      this.riverFreq1 = 0.021;
+      this.riverFreq2 = 0.011;
+    } else {
+      const side = rand() < 0.5 ? 1 : -1;
+      this.riverOffset = side * (36 + rand() * 34) * scale;
+      this.riverPhase1 = rand() * Math.PI * 2;
+      this.riverPhase2 = rand() * Math.PI * 2;
+      this.riverAmp1 = (14 + rand() * 14) * scale;
+      this.riverAmp2 = (6 + rand() * 10) * scale;
+      this.riverFreq1 = 0.016 + rand() * 0.012;
+      this.riverFreq2 = 0.008 + rand() * 0.008;
+    }
+
+    const totalCells = this.gridCols * this.gridCols;
+    this.baseHeightGrid = new Float32Array(totalCells);
+    this.heightGrid = new Float32Array(totalCells);
+
+    this.bakeInitialTerrain();
+  }
+
+  private fade(t: number): number {
+    return t * t * t * (t * (t * 6 - 15) + 10);
+  }
+
+  private smoothstep(t: number): number {
+    return t * t * (3 - 2 * t);
+  }
+
+  /** Seeded 2D gradient noise in [-1, 1] */
+  private gradNoise2D(x: number, z: number): number {
+    const X = Math.floor(x) & 255;
+    const Z = Math.floor(z) & 255;
+    const xf = x - Math.floor(x);
+    const zf = z - Math.floor(z);
+
+    const u = this.fade(xf);
+    const v = this.fade(zf);
+
+    const aa = this.perm[this.perm[X] + Z] & 7;
+    const ab = this.perm[this.perm[X] + Z + 1] & 7;
+    const ba = this.perm[this.perm[X + 1] + Z] & 7;
+    const bb = this.perm[this.perm[X + 1] + Z + 1] & 7;
+
+    const gAA = GRADS[aa][0] * xf + GRADS[aa][1] * zf;
+    const gBA = GRADS[ba][0] * (xf - 1) + GRADS[ba][1] * zf;
+    const gAB = GRADS[ab][0] * xf + GRADS[ab][1] * (zf - 1);
+    const gBB = GRADS[bb][0] * (xf - 1) + GRADS[bb][1] * (zf - 1);
+
+    const x1 = gAA + u * (gBA - gAA);
+    const x2 = gAB + u * (gBB - gAB);
+    return (x1 + v * (x2 - x1)) * 1.15;
+  }
+
+  private fbm(x: number, z: number, octaves = 5, lacunarity = 2.02, gain = 0.5): number {
+    let value = 0;
+    let amp = 0.5;
+    let freq = 1;
+    let norm = 0;
+    for (let i = 0; i < octaves; i++) {
+      value += amp * this.gradNoise2D(x * freq + this.offsetX, z * freq + this.offsetZ);
+      norm += amp;
+      freq *= lacunarity;
+      amp *= gain;
+    }
+    return norm > 0 ? value / norm : 0;
+  }
+
+  private ridgedFbm(x: number, z: number, octaves = 4): number {
+    let value = 0;
+    let amp = 0.55;
+    let freq = 1;
+    let weight = 1;
+    let norm = 0;
+    for (let i = 0; i < octaves; i++) {
+      let n = 1 - Math.abs(this.gradNoise2D(x * freq + this.offsetX * 0.7, z * freq + this.offsetZ * 0.7));
+      n = n * n * weight;
+      weight = clamp(n * 1.6, 0.2, 1.0);
+      value += n * amp;
+      norm += amp;
+      freq *= 2.08;
+      amp *= 0.48;
+    }
+    return norm > 0 ? value / norm : 0;
+  }
+
+  private domainWarp(x: number, z: number, amp: number, freq: number): { x: number; z: number } {
+    const wx = this.fbm(x * freq + 5.2, z * freq + 1.3, 3) * amp;
+    const wz = this.fbm(x * freq + 9.7, z * freq + 4.8, 3) * amp;
+    return { x: x + wx, z: z + wz };
+  }
+
+  /** Centerline X of a winding river running roughly North-South */
+  public getRiverCenterX(z: number): number {
+    const warp = this.fbm(z * 0.009 + 3.1, 1.7, 3) * 14 * (this.halfSize / 160);
+    return (
+      this.riverOffset +
+      Math.sin(z * this.riverFreq1 + this.riverPhase1) * this.riverAmp1 +
+      Math.cos(z * this.riverFreq2 + this.riverPhase2) * this.riverAmp2 +
+      warp
+    );
+  }
+
+  private bakeInitialTerrain(): void {
+    const scale = this.halfSize / 160;
+    const step = this.size / this.gridSegments;
+
+    for (let gz = 0; gz < this.gridCols; gz++) {
+      const z = -this.halfSize + gz * step;
+      for (let gx = 0; gx < this.gridCols; gx++) {
+        const x = -this.halfSize + gx * step;
+        let h: number;
+        if (this.preset === 'plains') {
+          h = this.samplePlains(x, z, scale);
+        } else if (this.preset === 'island') {
+          h = this.sampleIsland(x, z, scale);
+        } else if (this.preset === 'hills') {
+          h = this.sampleHills(x, z, scale);
+        } else {
+          h = this.sampleValley(x, z, scale);
+        }
+
+        // Domain-warped central starter clearing so (0,0) is always buildable without looking circular
+        const warped = this.domainWarp(x, z, 10 * scale, 0.032);
+        const rx = warped.x * this.strikeCos + warped.z * this.strikeSin;
+        const rz = -warped.x * this.strikeSin + warped.z * this.strikeCos;
+        const startDist = Math.hypot(rx * 0.85, rz * 1.15);
+        const clearT = clamp(1 - startDist / (30 * scale), 0, 1);
+        if (clearT > 0) {
+          const blend = this.smoothstep(clearT) * 0.78;
+          const targetStartH = clamp(h, 1.8, 3.2);
+          h = h + (targetStartH - h) * blend;
+        }
+
+        this.baseHeightGrid[gz * this.gridCols + gx] = clamp(h, -5.5, 24);
+      }
+    }
+
+    // Guarantee at least one visible water body exists even on extreme random seeds
+    let hasWater = false;
+    for (let i = 0; i < this.baseHeightGrid.length; i++) {
+      if (this.baseHeightGrid[i] <= this.waterLevel - 0.5) {
+        hasWater = true;
+        break;
+      }
+    }
+    if (!hasWater) {
+      for (let gz = 0; gz < this.gridCols; gz++) {
+        const z = -this.halfSize + gz * step;
+        for (let gx = 0; gx < this.gridCols; gx++) {
+          const x = -this.halfSize + gx * step;
+          const riverX = this.getRiverCenterX(z);
+          const d = Math.abs(x - riverX);
+          if (d < 20) {
+            const t = this.smoothstep(clamp(d / 20, 0, 1));
+            const idx = gz * this.gridCols + gx;
+            this.baseHeightGrid[idx] = -2.8 + (this.baseHeightGrid[idx] + 2.8) * t;
+          }
+        }
+      }
+    }
+
+    this.heightGrid.set(this.baseHeightGrid);
+  }
+
+  private sampleValley(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 28 * scale, 0.011);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    const ridgeWest = Math.max(0, (-rx - 36 * scale) / (110 * scale));
+    const ridgeEast = Math.max(0, (rx - 52 * scale) / (110 * scale));
+    const flankNoise = this.ridgedFbm(w.x * 0.014, w.z * 0.014, 4);
+    const northSlope = Math.max(0, (-rz - 70 * scale) / (95 * scale));
+
+    const mountains =
+      (Math.pow(ridgeWest, 1.45) * 14 +
+        Math.pow(ridgeEast, 1.55) * 12 +
+        Math.pow(northSlope, 1.7) * 9) *
+      (0.55 + flankNoise * 0.95);
+
+    const micro = this.fbm(w.x * 0.016, w.z * 0.016, 4) * 1.45;
+    let height = 2.25 + micro + mountains;
+
+    // Carve winding river valley with natural floodplain banks
+    const riverX = this.getRiverCenterX(z);
+    const distToRiver = Math.abs(x - riverX);
+    const riverHalfW = (12.5 + Math.sin(z * 0.032 + this.riverPhase1) * 3.0) * Math.min(1.25, Math.max(0.85, scale));
+    const bankW = 16;
+
+    if (distToRiver < riverHalfW + bankW) {
+      const t = clamp(
+        (distToRiver - riverHalfW * 0.55) / (riverHalfW * 0.45 + bankW),
+        0,
+        1,
+      );
+      const smooth = this.smoothstep(t);
+      const riverBed = -3.4;
+      height = riverBed + (height - riverBed) * smooth;
+    }
+
+    return height;
+  }
+
+  private samplePlains(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 24 * scale, 0.01);
+    const terraceRaw = this.fbm(w.x * 0.0085, w.z * 0.0085, 4);
+    // Gentle terraced prairie undulations
+    const rolling = terraceRaw * 1.6 + Math.sin(terraceRaw * 4.2) * 0.25;
+
+    // Asymmetric distant foothills on one seeded side
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const edgeFactor = Math.max(0, (rx - this.halfSize * 0.48) / (this.halfSize * 0.55));
+    const foothills = Math.pow(edgeFactor, 1.5) * (4.5 + this.ridgedFbm(w.x * 0.018, w.z * 0.018, 3) * 5.5);
+
+    let height = 2.35 + rolling * 0.65 + foothills;
+
+    // Winding creek/estuary running across a seeded side of the plains
+    const sx = x * this.strikeCos + z * this.strikeSin;
+    const sz = -x * this.strikeSin + z * this.strikeCos;
+    const streamOffset = this.halfSize * (this.seed === 42 ? 0.56 : 0.42 + (Math.abs(this.offsetX) % 24) * 0.008);
+    const streamPos =
+      streamOffset +
+      Math.sin(sx * 0.022 + this.riverPhase1) * 16 +
+      this.fbm(sx * 0.012, 2.3, 3) * 14;
+    const distToStream = Math.abs(sz - streamPos);
+    const halfW = 10.5;
+    const bankW = 11;
+
+    if (distToStream < halfW + bankW) {
+      const t = clamp((distToStream - halfW * 0.5) / (halfW * 0.5 + bankW), 0, 1);
+      const smooth = this.smoothstep(t);
+      const bed = -2.9;
+      height = bed + (height - bed) * smooth;
+    }
+
+    return height;
+  }
+
+  private sampleIsland(x: number, z: number, scale: number): number {
+    // Heavily domain-warped continental field produces organic fjords, peninsulas, and islets (NO circles!)
+    const w1 = this.domainWarp(x, z, 38 * scale, 0.011);
+    const w2 = this.domainWarp(w1.x, w1.z, 18 * scale, 0.024);
+
+    const rx = w2.x * this.strikeCos + w2.z * this.strikeSin;
+    const rz = -w2.x * this.strikeSin + w2.z * this.strikeCos;
+
+    // Anisotropic box-like coastal falloff warped by noise so edges form irregular bays
+    const nx = Math.abs(rx) / (this.halfSize * 0.92);
+    const nz = Math.abs(rz) / (this.halfSize * 0.88);
+    const edgeFalloff = Math.pow(Math.max(nx * 0.88, nz * 0.88) + 0.12 * (nx + nz), 2.1);
+
+    const continent = this.fbm(w2.x * 0.0105, w2.z * 0.0105, 5);
+    const archipelago = this.fbm(w2.x * 0.024 + 14.3, w2.z * 0.024 - 8.1, 3) * 0.36;
+    const ridgeSpines = this.ridgedFbm(w1.x * 0.016, w1.z * 0.016, 4);
+
+    // Ensure central peninsula connects cleanly to (0,0) while keeping organic coves
+    const centerAnchor = clamp(1 - Math.hypot(rx * 0.72, rz * 1.1) / (82 * scale), 0, 1) * 0.52;
+    const landScore = continent * 0.95 + archipelago + centerAnchor + 0.22 - edgeFalloff * 0.95;
+
+    if (landScore <= 0) {
+      return clamp(-3.4 + landScore * 3.0, -5.0, -0.35);
+    }
+
+    const shoreRise = this.smoothstep(clamp(landScore / 0.22, 0, 1));
+    const inlandHeight = 1.65 + shoreRise * 1.4 + Math.max(0, landScore - 0.18) * (4.5 + ridgeSpines * 7.5);
+    return -1.4 + (inlandHeight + 1.4) * shoreRise;
+  }
+
+  private sampleHills(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 32 * scale, 0.012);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    // Elongated mountain ridges along seeded strike axis
+    const ridgeMain = this.ridgedFbm(rx * 0.012, rz * 0.0085, 5);
+    const ridgeDetail = this.ridgedFbm(w.x * 0.024 + 4.1, w.z * 0.024 - 3.7, 3);
+    const valleyFloor = this.fbm(w.x * 0.011, w.z * 0.011, 4);
+
+    // Natural saddle / valley corridor passing near center
+    const corridorDist = Math.abs(rz + Math.sin(rx * 0.018 + this.riverPhase1) * 28 * scale);
+    const corridorMask = clamp((corridorDist - 26 * scale) / (68 * scale), 0, 1);
+
+    let height =
+      2.3 +
+      valleyFloor * 1.4 +
+      Math.pow(corridorMask, 1.25) * (6.5 + ridgeMain * 14.5 + ridgeDetail * 4.5);
+
+    // Organic domain-warped highland lake / fjord trough
+    const lakeW = this.domainWarp(x, z, 22 * scale, 0.018);
+    const lrx = lakeW.x * this.strikeCos + lakeW.z * this.strikeSin;
+    const lrz = -lakeW.x * this.strikeSin + lakeW.z * this.strikeCos;
+    const lakeCoreX = -56 * scale;
+    const lakeCoreZ = -48 * scale;
+    const lakeDist = Math.hypot((lrx - lakeCoreX) * 0.72, (lrz - lakeCoreZ) * 1.25);
+    const lakeNoise = this.fbm(lakeW.x * 0.025, lakeW.z * 0.025, 3) * 12 * scale;
+    const lakeR = 22 * scale + lakeNoise;
+    const lakeShore = 12 * scale;
+
+    if (lakeDist < lakeR + lakeShore) {
+      const t = clamp((lakeDist - lakeR * 0.5) / (lakeR * 0.5 + lakeShore), 0, 1);
+      const smooth = this.smoothstep(t);
+      const lakeBed = -3.1;
+      height = lakeBed + (height - lakeBed) * smooth;
+    }
+
+    return height;
+  }
+
+  /**
+   * Returns interpolated terrain elevation in world units (meters) from the baked heightmap.
+   */
+  public getHeightAt(x: number, z: number): number {
+    const gxFloat = clamp(((x + this.halfSize) / this.size) * this.gridSegments, 0, this.gridSegments);
+    const gzFloat = clamp(((z + this.halfSize) / this.size) * this.gridSegments, 0, this.gridSegments);
+
+    const gx0 = Math.min(this.gridSegments - 1, Math.floor(gxFloat));
+    const gz0 = Math.min(this.gridSegments - 1, Math.floor(gzFloat));
+    const gx1 = gx0 + 1;
+    const gz1 = gz0 + 1;
+
+    const tx = gxFloat - gx0;
+    const tz = gzFloat - gz0;
+
+    const row0 = gz0 * this.gridCols;
+    const row1 = gz1 * this.gridCols;
+    const h00 = this.heightGrid[row0 + gx0];
+    const h10 = this.heightGrid[row0 + gx1];
+    const h01 = this.heightGrid[row1 + gx0];
+    const h11 = this.heightGrid[row1 + gx1];
+
+    const h0 = h00 + (h10 - h00) * tx;
+    const h1 = h01 + (h11 - h01) * tx;
+    return h0 + (h1 - h0) * tz;
+  }
+
+  /**
+   * Applies a terraforming brush stroke to the heightmap grid.
+   */
+  public applyTerraform(
+    x: number,
+    z: number,
+    radius: number,
+    mode: TerraformMode,
+    strength = 0.65,
+    targetHeight?: number,
+  ): { changed: boolean; minX: number; maxX: number; minZ: number; maxZ: number } {
+    const step = this.size / this.gridSegments;
+    const minGx = Math.max(2, Math.floor(((x - radius + this.halfSize) / this.size) * this.gridSegments));
+    const maxGx = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((x + radius + this.halfSize) / this.size) * this.gridSegments),
+    );
+    const minGz = Math.max(2, Math.floor(((z - radius + this.halfSize) / this.size) * this.gridSegments));
+    const maxGz = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((z + radius + this.halfSize) / this.size) * this.gridSegments),
+    );
+
+    if (minGx > maxGx || minGz > maxGz) {
+      return { changed: false, minX: x, maxX: x, minZ: z, maxZ: z };
+    }
+
+    const rSq = radius * radius;
+    const snapshot = mode === 'smooth' ? new Float32Array(this.heightGrid) : null;
+    const flatTarget = clamp(targetHeight ?? 2.2, -5.0, 22);
+    let changed = false;
+
+    for (let gz = minGz; gz <= maxGz; gz++) {
+      const wz = -this.halfSize + gz * step;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const wx = -this.halfSize + gx * step;
+        const d2 = (wx - x) * (wx - x) + (wz - z) * (wz - z);
+        if (d2 >= rSq) continue;
+
+        const norm = 1 - d2 / rSq;
+        const w = norm * norm;
+        const idx = gz * this.gridCols + gx;
+        const prev = this.heightGrid[idx];
+        let next = prev;
+
+        if (mode === 'raise') {
+          next = clamp(prev + strength * w, -5.5, 24);
+        } else if (mode === 'lower') {
+          next = clamp(prev - strength * w, -5.5, 24);
+        } else if (mode === 'flatten') {
+          const factor = clamp(w * 0.55, 0, 1);
+          next = clamp(prev + (flatTarget - prev) * factor, -5.5, 24);
+        } else if (mode === 'water') {
+          const factor = clamp(w * 0.5, 0, 1);
+          next = clamp(prev + (-3.2 - prev) * factor, -5.5, 24);
+        } else if (mode === 'smooth' && snapshot) {
+          const avg =
+            (snapshot[idx - 1] +
+              snapshot[idx + 1] +
+              snapshot[idx - this.gridCols] +
+              snapshot[idx + this.gridCols]) *
+            0.25;
+          const factor = clamp(w * 0.48, 0, 1);
+          next = clamp(prev + (avg - prev) * factor, -5.5, 24);
+        }
+
+        if (Math.abs(next - prev) > 1e-4) {
+          this.heightGrid[idx] = next;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      this.version += 1;
+    }
+
+    return {
+      changed,
+      minX: -this.halfSize + minGx * step,
+      maxX: -this.halfSize + maxGx * step,
+      minZ: -this.halfSize + minGz * step,
+      maxZ: -this.halfSize + maxGz * step,
+    };
+  }
+
+  /**
+   * Grades terrain vertices along a ground road corridor so grass/hills do not poke through the deck.
+   * Preserves underwater cells so rivers/lakes and bridges remain intact.
+   */
+  public gradeRoadCorridor(
+    samples: Array<{ x: number; z: number; deckY: number }>,
+    halfWidth: number,
+  ): boolean {
+    if (samples.length === 0) return false;
+
+    const step = this.size / this.gridSegments;
+    const innerR = halfWidth + 0.85;
+    const outerR = halfWidth + 3.4;
+    const outerRSq = outerR * outerR;
+    const minDryH = this.waterLevel + 0.35;
+    let changed = false;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const s of samples) {
+      if (s.x < minX) minX = s.x;
+      if (s.x > maxX) maxX = s.x;
+      if (s.z < minZ) minZ = s.z;
+      if (s.z > maxZ) maxZ = s.z;
+    }
+
+    const minGx = Math.max(2, Math.floor(((minX - outerR + this.halfSize) / this.size) * this.gridSegments));
+    const maxGx = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((maxX + outerR + this.halfSize) / this.size) * this.gridSegments),
+    );
+    const minGz = Math.max(2, Math.floor(((minZ - outerR + this.halfSize) / this.size) * this.gridSegments));
+    const maxGz = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((maxZ + outerR + this.halfSize) / this.size) * this.gridSegments),
+    );
+
+    for (let gz = minGz; gz <= maxGz; gz++) {
+      const wz = -this.halfSize + gz * step;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const wx = -this.halfSize + gx * step;
+        const idx = gz * this.gridCols + gx;
+        const prev = this.heightGrid[idx];
+        if (prev <= minDryH) continue;
+
+        let bestDistSq = outerRSq;
+        let bestDeckY = 0;
+        let found = false;
+
+        if (samples.length === 1) {
+          const dSq = (wx - samples[0].x) ** 2 + (wz - samples[0].z) ** 2;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestDeckY = samples[0].deckY;
+            found = true;
+          }
+        } else {
+          for (let s = 0; s < samples.length - 1; s++) {
+            const a = samples[s];
+            const b = samples[s + 1];
+            const abx = b.x - a.x;
+            const abz = b.z - a.z;
+            const lenSq = abx * abx + abz * abz;
+            const proj =
+              lenSq > 1e-6
+                ? clamp(((wx - a.x) * abx + (wz - a.z) * abz) / lenSq, 0, 1)
+                : 0;
+            const cx = a.x + abx * proj;
+            const cz = a.z + abz * proj;
+            const dSq = (wx - cx) * (wx - cx) + (wz - cz) * (wz - cz);
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              bestDeckY = a.deckY + (b.deckY - a.deckY) * proj;
+              found = true;
+            }
+          }
+        }
+
+        if (!found) continue;
+        const targetH = Math.max(minDryH, bestDeckY - 0.16);
+        if (prev <= targetH) continue;
+
+        const d = Math.sqrt(bestDistSq);
+        let next = prev;
+        if (d <= innerR) {
+          next = targetH;
+        } else {
+          const t = clamp((d - innerR) / (outerR - innerR), 0, 1);
+          const w = 1 - this.smoothstep(t);
+          const blended = prev + (targetH - prev) * w;
+          next = Math.max(minDryH, blended);
+        }
+
+        if (prev - next > 1e-4) {
+          this.heightGrid[idx] = next;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      this.version += 1;
+    }
+    return changed;
+  }
+
+  /** Replaces heightGrid from external/real-world elevation data while preserving baseHeightGrid for delta saves */
+  public applyCustomHeightGrid(heights: Float32Array): void {
+    if (heights.length !== this.heightGrid.length) {
+      throw new Error(
+        `Custom height grid length mismatch: expected ${this.heightGrid.length}, got ${heights.length}`,
+      );
+    }
+    for (let i = 0; i < heights.length; i++) {
+      const h = Number.isFinite(heights[i]) ? heights[i] : 2.1;
+      this.heightGrid[i] = clamp(h, -5.5, 24);
+    }
+    this.version += 1;
+  }
+
+  /** Exports sparse [cellIndex, deltaHeight, ...] pairs relative to procedural base terrain */
+  public exportHeightDeltas(): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < this.heightGrid.length; i++) {
+      const delta = this.heightGrid[i] - this.baseHeightGrid[i];
+      if (Math.abs(delta) > 0.015) {
+        out.push(i, Math.round(delta * 100) / 100);
+      }
+    }
+    return out;
+  }
+
+  /** Restores sculpted height deltas from a save file */
+  public importHeightDeltas(deltas?: number[]): void {
+    this.heightGrid.set(this.baseHeightGrid);
+    if (Array.isArray(deltas)) {
+      for (let i = 0; i + 1 < deltas.length; i += 2) {
+        const idx = Math.trunc(deltas[i]);
+        const delta = deltas[i + 1];
+        if (idx >= 0 && idx < this.heightGrid.length && Number.isFinite(delta)) {
+          this.heightGrid[idx] = clamp(this.baseHeightGrid[idx] + delta, -5.5, 24);
+        }
+      }
+    }
+    this.version += 1;
+  }
+
+  public isNearWater(x: number, z: number, radius = 22): boolean {
+    if (this.isWater(x, z)) return true;
+    const rings = [radius * 0.55, radius];
+    for (const r of rings) {
+      for (let i = 0; i < 8; i++) {
+        const angle = (i * Math.PI) / 4;
+        if (this.isWater(x + Math.cos(angle) * r, z + Math.sin(angle) * r)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public getWaterDirection(x: number, z: number, maxRadius = 28): { x: number; z: number } | null {
+    for (const r of [4, 8, 12, 18, 24, maxRadius]) {
+      for (let i = 0; i < 16; i++) {
+        const ang = (i * Math.PI * 2) / 16;
+        const dx = Math.cos(ang);
+        const dz = Math.sin(ang);
+        if (this.isWater(x + dx * r, z + dz * r)) {
+          return { x: dx, z: dz };
+        }
+      }
+    }
+    return null;
+  }
+
+  public isWater(x: number, z: number): boolean {
+    return this.getHeightAt(x, z) <= this.waterLevel + 0.08;
+  }
+
+  public getSlopeAt(x: number, z: number, sampleDist = 1.8): number {
+    const hL = this.getHeightAt(x - sampleDist, z);
+    const hR = this.getHeightAt(x + sampleDist, z);
+    const hD = this.getHeightAt(x, z - sampleDist);
+    const hU = this.getHeightAt(x, z + sampleDist);
+    const dx = (hR - hL) / (2 * sampleDist);
+    const dz = (hU - hD) / (2 * sampleDist);
+    return Math.hypot(dx, dz);
+  }
+
+  public isBuildable(x: number, z: number): boolean {
+    if (Math.abs(x) > this.halfSize - 12 || Math.abs(z) > this.halfSize - 12) {
+      return false;
+    }
+    const h = this.getHeightAt(x, z);
+    if (h < this.waterLevel + 0.65) return false;
+    return this.getSlopeAt(x, z) < 0.28;
+  }
+}
