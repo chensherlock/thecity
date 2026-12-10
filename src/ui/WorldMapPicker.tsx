@@ -2,17 +2,22 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crosshair,
   Globe2,
+  Hand,
   Layers,
+  Loader2,
   LocateFixed,
   Maximize2,
   Minimize2,
   Minus,
   Plus,
+  Scan,
 } from 'lucide-react';
 import type { RealWorldCityPreset } from '../sim/realworld/CityPresets';
 import {
+  computeMercatorSamplingWindow,
+  computeSelectionFromTileBox,
+  formatSpanKm,
   latLonToTileFloat,
-  metersPerPixelAtLat,
   recommendedZoomForSpan,
   tileFloatToLatLon,
 } from '../sim/realworld/OsmParser';
@@ -25,12 +30,14 @@ export interface WorldMapPickerProps {
   focusToken: number;
   fillHeight?: boolean;
   onSelectLocation: (lat: number, lon: number, matchedPreset?: RealWorldCityPreset) => void;
+  onSelectRegion?: (lat: number, lon: number, spanMeters: number) => void;
 }
 
-type MapLayerMode = 'osm' | 'satellite';
+type MapLayerMode = 'satellite' | 'topo';
+type MapInteractionMode = 'box' | 'pan';
 
 const TILE_SIZE = 256;
-const MIN_ZOOM = 2;
+const MIN_ZOOM = 0;
 const MAX_ZOOM = 15;
 
 function clamp(v: number, min: number, max: number): number {
@@ -38,10 +45,10 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 function getTileUrl(layer: MapLayerMode, z: number, tx: number, ty: number): string {
-  if (layer === 'satellite') {
-    return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${tx}`;
+  if (layer === 'topo') {
+    return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${z}/${ty}/${tx}`;
   }
-  return `https://tile.openstreetmap.org/${z}/${tx}/${ty}.png`;
+  return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${tx}`;
 }
 
 export function WorldMapPicker({
@@ -52,6 +59,7 @@ export function WorldMapPicker({
   focusToken,
   fillHeight = false,
   onSelectLocation,
+  onSelectRegion,
 }: WorldMapPickerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ width: number; height: number }>({
@@ -63,16 +71,36 @@ export function WorldMapPicker({
     lat: selectedLat,
     lon: selectedLon,
   });
-  const [layer, setLayer] = useState<MapLayerMode>('osm');
+  const [layer, setLayer] = useState<MapLayerMode>('satellite');
+  const [interactionMode, setInteractionMode] = useState<MapInteractionMode>('box');
   const [expanded, setExpanded] = useState<boolean>(false);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [boxDraft, setBoxDraft] = useState<{
+    startX: number;
+    startY: number;
+    currX: number;
+    currY: number;
+  } | null>(null);
   const [hoverGeo, setHoverGeo] = useState<{ lat: number; lon: number } | null>(null);
+  const [settledTileUrls, setSettledTileUrls] = useState<Set<string>>(() => new Set());
+
+  const markTileSettled = (url: string) => {
+    setSettledTileUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
 
   const prevFocusTokenRef = useRef<number>(focusToken);
   const dragRef = useRef<{
     pointerId: number;
-    startX: number;
-    startY: number;
+    mode: 'box' | 'pan';
+    startClientX: number;
+    startClientY: number;
+    startLocalX: number;
+    startLocalY: number;
     startTx: number;
     startTy: number;
     moved: boolean;
@@ -200,30 +228,58 @@ export function WorldMapPicker({
     };
   };
 
+  const sampling = useMemo(
+    () => computeMercatorSamplingWindow(selectedLat, selectedLon, spanMeters, zoom),
+    [selectedLat, selectedLon, spanMeters, zoom],
+  );
   const selectedPx = projectToScreen(selectedLat, selectedLon);
-  const boxPx = spanMeters / metersPerPixelAtLat(selectedLat, zoom);
+  let boxDx = sampling.centerTx - centerTf.tx;
+  if (boxDx > n * 0.5) boxDx -= n;
+  if (boxDx < -n * 0.5) boxDx += n;
+  const boxCenterPx = {
+    x: size.width * 0.5 + boxDx * TILE_SIZE,
+    y: size.height * 0.5 + (sampling.centerTy - centerTf.ty) * TILE_SIZE,
+  };
+  const boxPx = sampling.spanTiles * TILE_SIZE;
   const showBox = boxPx >= 12;
+  const hasSettledTile = tiles.length === 0 || tiles.some((t) => settledTileUrls.has(t.url));
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    const el = containerRef.current;
+    if (!el) return;
+    if (e.button !== 0 && e.button !== 2) return;
+    const rect = el.getBoundingClientRect();
+    const mx = clamp(e.clientX - rect.left, 0, rect.width);
+    const my = clamp(e.clientY - rect.top, 0, rect.height);
+    const useBox = e.button === 0 && (interactionMode === 'box' || e.shiftKey);
+
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
+      mode: useBox ? 'box' : 'pan',
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startLocalX: mx,
+      startLocalY: my,
       startTx: centerTf.tx,
       startTy: centerTf.ty,
       moved: false,
     };
-    setIsDragging(true);
+    if (useBox) {
+      setIsPanning(false);
+    } else {
+      setIsPanning(true);
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const el = containerRef.current;
+    let mx = 0;
+    let my = 0;
     if (el) {
       const rect = el.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+      mx = e.clientX - rect.left;
+      my = e.clientY - rect.top;
       const tfX = centerTf.tx + (mx - rect.width * 0.5) / TILE_SIZE;
       const tfY = centerTf.ty + (my - rect.height * 0.5) / TILE_SIZE;
       if (tfY >= 0 && tfY <= n) {
@@ -235,18 +291,28 @@ export function WorldMapPicker({
 
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) > 4) {
+    const dx = e.clientX - drag.startClientX;
+    const dy = e.clientY - drag.startClientY;
+    if (!drag.moved && Math.hypot(dx, dy) > 5) {
       drag.moved = true;
     }
-    if (drag.moved) {
+    if (!drag.moved) return;
+
+    if (drag.mode === 'pan') {
       const nextTx = drag.startTx - dx / TILE_SIZE;
       const nextTy = clamp(drag.startTy - dy / TILE_SIZE, 0.25, n - 0.25);
       const nextCenter = tileFloatToLatLon(nextTx, nextTy, zoom);
       setViewCenter({
         lat: clamp(nextCenter.lat, -82, 82),
         lon: nextCenter.lon,
+      });
+    } else if (el) {
+      const rect = el.getBoundingClientRect();
+      setBoxDraft({
+        startX: drag.startLocalX,
+        startY: drag.startLocalY,
+        currX: clamp(mx, 0, rect.width),
+        currY: clamp(my, 0, rect.height),
       });
     }
   };
@@ -255,12 +321,33 @@ export function WorldMapPicker({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     dragRef.current = null;
-    setIsDragging(false);
+    setIsPanning(false);
+    setBoxDraft(null);
 
-    if (!drag.moved && containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const mx = clamp(e.clientX - rect.left, 0, rect.width);
+    const my = clamp(e.clientY - rect.top, 0, rect.height);
+
+    if (drag.mode === 'box' && drag.moved) {
+      const boxW = Math.abs(mx - drag.startLocalX);
+      const boxH = Math.abs(my - drag.startLocalY);
+      if (Math.max(boxW, boxH) >= 10) {
+        const tx0 = centerTf.tx + (drag.startLocalX - rect.width * 0.5) / TILE_SIZE;
+        const ty0 = centerTf.ty + (drag.startLocalY - rect.height * 0.5) / TILE_SIZE;
+        const tx1 = centerTf.tx + (mx - rect.width * 0.5) / TILE_SIZE;
+        const ty1 = centerTf.ty + (my - rect.height * 0.5) / TILE_SIZE;
+        const sel = computeSelectionFromTileBox(tx0, ty0, tx1, ty1, zoom);
+        if (onSelectRegion) {
+          onSelectRegion(sel.lat, sel.lon, sel.spanMeters);
+        } else {
+          onSelectLocation(sel.lat, sel.lon);
+        }
+        return;
+      }
+    }
+
+    if (!drag.moved && e.button === 0) {
       const clickTx = centerTf.tx + (mx - rect.width * 0.5) / TILE_SIZE;
       const clickTy = centerTf.ty + (my - rect.height * 0.5) / TILE_SIZE;
       if (clickTy >= 0 && clickTy <= n) {
@@ -275,7 +362,7 @@ export function WorldMapPicker({
   };
 
   const handleGlobalView = () => {
-    setZoom(2);
+    setZoom(1);
     setViewCenter({ lat: 20, lon: 15 });
   };
 
@@ -296,6 +383,23 @@ export function WorldMapPicker({
       ? 'h-full min-h-[250px] flex-1'
       : 'h-60';
 
+  const draftBoxPreview = useMemo(() => {
+    if (!boxDraft) return null;
+    const left = Math.min(boxDraft.startX, boxDraft.currX);
+    const top = Math.min(boxDraft.startY, boxDraft.currY);
+    const width = Math.abs(boxDraft.currX - boxDraft.startX);
+    const height = Math.abs(boxDraft.currY - boxDraft.startY);
+    const sidePx = Math.max(width, height);
+    const cx = (boxDraft.startX + boxDraft.currX) * 0.5;
+    const cy = (boxDraft.startY + boxDraft.currY) * 0.5;
+    const tx0 = centerTf.tx + (boxDraft.startX - size.width * 0.5) / TILE_SIZE;
+    const ty0 = centerTf.ty + (boxDraft.startY - size.height * 0.5) / TILE_SIZE;
+    const tx1 = centerTf.tx + (boxDraft.currX - size.width * 0.5) / TILE_SIZE;
+    const ty1 = centerTf.ty + (boxDraft.currY - size.height * 0.5) / TILE_SIZE;
+    const sel = computeSelectionFromTileBox(tx0, ty0, tx1, ty1, zoom);
+    return { left, top, width, height, sidePx, cx, cy, spanMeters: sel.spanMeters };
+  }, [boxDraft, centerTf.tx, centerTf.ty, size.height, size.width, zoom]);
+
   return (
     <div className={wrapperClass}>
       <div
@@ -305,11 +409,18 @@ export function WorldMapPicker({
         onPointerUp={handlePointerUp}
         onPointerCancel={() => {
           dragRef.current = null;
-          setIsDragging(false);
+          setIsPanning(false);
+          setBoxDraft(null);
         }}
+        onContextMenu={(e) => e.preventDefault()}
         onPointerLeave={() => setHoverGeo(null)}
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, rgba(148,163,184,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.08) 1px, transparent 1px)',
+          backgroundSize: '32px 32px',
+        }}
         className={`relative w-full touch-none select-none overflow-hidden bg-slate-900 transition-[height] duration-200 ${containerHeightClass} ${
-          isDragging ? 'cursor-grabbing' : 'cursor-crosshair'
+          isPanning ? 'cursor-grabbing' : interactionMode === 'box' ? 'cursor-crosshair' : 'cursor-grab'
         }`}
       >
         {/* Slippy Map Tiles */}
@@ -321,6 +432,8 @@ export function WorldMapPicker({
               alt=""
               draggable={false}
               loading="eager"
+              onLoad={() => markTileSettled(t.url)}
+              onError={() => markTileSettled(t.url)}
               style={{
                 position: 'absolute',
                 left: `${t.left}px`,
@@ -333,6 +446,13 @@ export function WorldMapPicker({
             />
           ))}
         </div>
+
+        {!hasSettledTile && (
+          <div className="pointer-events-none absolute bottom-8 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-sky-400/40 bg-stone-950/85 px-2.5 py-1 text-[10px] font-medium text-sky-200 shadow backdrop-blur-sm">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            <span>載入地圖圖磚中...</span>
+          </div>
+        )}
 
         {/* Preset City Pins */}
         {presets.map((city) => {
@@ -365,12 +485,12 @@ export function WorldMapPicker({
           );
         })}
 
-        {/* Selected Sampling Area Box & Crosshair */}
-        <div
-          style={{ left: `${selectedPx.x}px`, top: `${selectedPx.y}px` }}
-          className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
-        >
-          {showBox && (
+        {/* Selected Sampling Area Box */}
+        {showBox && (
+          <div
+            style={{ left: `${boxCenterPx.x}px`, top: `${boxCenterPx.y}px` }}
+            className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+          >
             <div
               style={{
                 width: `${Math.min(boxPx, size.width * 1.6)}px`,
@@ -379,11 +499,46 @@ export function WorldMapPicker({
               className="relative flex items-center justify-center rounded border-2 border-sky-300 bg-sky-400/20 shadow-[0_0_16px_rgba(56,189,248,0.45)]"
             >
               <span className="absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-stone-950/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200 shadow">
-                {(spanMeters / 1000).toFixed(1)} × {(spanMeters / 1000).toFixed(1)} km
+                {formatSpanKm(spanMeters)} × {formatSpanKm(spanMeters)}
               </span>
             </div>
-          )}
-          <div className="absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center">
+          </div>
+        )}
+
+        {/* Live Marquee Box Selection Preview */}
+        {draftBoxPreview && draftBoxPreview.sidePx >= 8 && (
+          <div className="pointer-events-none absolute inset-0 z-20">
+            <div
+              style={{
+                left: `${draftBoxPreview.left}px`,
+                top: `${draftBoxPreview.top}px`,
+                width: `${draftBoxPreview.width}px`,
+                height: `${draftBoxPreview.height}px`,
+              }}
+              className="absolute rounded border-2 border-dashed border-amber-300 bg-amber-400/15"
+            />
+            <div
+              style={{
+                left: `${draftBoxPreview.cx - draftBoxPreview.sidePx * 0.5}px`,
+                top: `${draftBoxPreview.cy - draftBoxPreview.sidePx * 0.5}px`,
+                width: `${draftBoxPreview.sidePx}px`,
+                height: `${draftBoxPreview.sidePx}px`,
+              }}
+              className="absolute rounded border border-sky-300/80 bg-sky-400/10"
+            >
+              <span className="absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-950 shadow">
+                框選 {formatSpanKm(draftBoxPreview.spanMeters)} × {formatSpanKm(draftBoxPreview.spanMeters)}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Selected Center Crosshair */}
+        <div
+          style={{ left: `${selectedPx.x}px`, top: `${selectedPx.y}px` }}
+          className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+        >
+          <div className="flex items-center justify-center">
             <span className="h-5 w-5 animate-ping rounded-full bg-amber-400/50" />
             <Crosshair className="absolute h-4 w-4 text-amber-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]" />
           </div>
@@ -416,6 +571,35 @@ export function WorldMapPicker({
             </button>
           </div>
 
+          <div className="flex overflow-hidden rounded-lg border border-stone-600/80 bg-stone-900/90 shadow-lg backdrop-blur-sm">
+            <button
+              type="button"
+              onClick={() => setInteractionMode('box')}
+              className={`flex items-center gap-1 px-2 py-1 text-[10px] font-semibold transition ${
+                interactionMode === 'box'
+                  ? 'bg-amber-400 text-stone-950'
+                  : 'text-stone-300 hover:bg-stone-700 hover:text-white'
+              }`}
+              title="左鍵拖曳框選取樣區域（右鍵可平移）"
+            >
+              <Scan className="h-3 w-3" />
+              <span>框選</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInteractionMode('pan')}
+              className={`flex items-center gap-1 border-l border-stone-700 px-2 py-1 text-[10px] font-semibold transition ${
+                interactionMode === 'pan'
+                  ? 'bg-sky-400 text-stone-950'
+                  : 'text-stone-300 hover:bg-stone-700 hover:text-white'
+              }`}
+              title="左鍵拖曳平移地圖（Shift+拖曳可框選）"
+            >
+              <Hand className="h-3 w-3" />
+              <span>平移</span>
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={handleGlobalView}
@@ -444,12 +628,12 @@ export function WorldMapPicker({
         >
           <button
             type="button"
-            onClick={() => setLayer((l) => (l === 'osm' ? 'satellite' : 'osm'))}
+            onClick={() => setLayer((l) => (l === 'satellite' ? 'topo' : 'satellite'))}
             className="flex items-center gap-1 rounded-lg border border-stone-600/80 bg-stone-900/90 px-2 py-1 text-[10px] font-semibold text-stone-200 shadow-lg backdrop-blur-sm transition hover:bg-stone-700 hover:text-white"
-            title="切換街道圖／衛星影像"
+            title="切換衛星影像／地形圖"
           >
             <Layers className="h-3 w-3 text-emerald-300" />
-            <span>{layer === 'osm' ? '衛星圖' : '街道圖'}</span>
+            <span>{layer === 'satellite' ? '地形圖' : '衛星圖'}</span>
           </button>
 
           <button
@@ -473,8 +657,13 @@ export function WorldMapPicker({
               ? `游標 ${hoverGeo.lat.toFixed(4)}, ${hoverGeo.lon.toFixed(4)}`
               : `中心 ${selectedLat.toFixed(4)}, ${selectedLon.toFixed(4)}`}
           </div>
+          <div className="hidden rounded bg-stone-950/80 px-2 py-0.5 text-stone-300 sm:block">
+            {interactionMode === 'box'
+              ? '左鍵框選範圍・右鍵平移・滾輪縮放'
+              : '左鍵平移・Shift+拖曳框選・滾輪縮放'}
+          </div>
           <div className="rounded bg-stone-950/80 px-1.5 py-0.5 text-[9px] text-stone-300">
-            {layer === 'osm' ? '© OpenStreetMap' : '© Esri World Imagery'}
+            {layer === 'satellite' ? '© Esri World Imagery' : '© Esri World Topo'}
           </div>
         </div>
       </div>

@@ -6,6 +6,8 @@ export type ServiceType =
   | 'power_nuclear'
   | 'water'
   | 'water_treatment'
+  | 'desalination_plant'
+  | 'water_well'
   | 'incinerator'
   | 'bus_stop'
   | 'metro_station'
@@ -147,6 +149,33 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     landValueBonus: 8,
     requiresRoad: true,
     requiresNearWater: true,
+    category: 'utility',
+  },
+  desalination_plant: {
+    label: '海水淡化廠',
+    cost: 7800,
+    upkeep: 145,
+    coverageRadius: 0,
+    utilityRadius: 210,
+    powerOutput: 0,
+    waterOutput: 520,
+    size: 11.6,
+    landValueBonus: 4,
+    requiresRoad: true,
+    requiresNearWater: true,
+    category: 'utility',
+  },
+  water_well: {
+    label: '水井',
+    cost: 950,
+    upkeep: 18,
+    coverageRadius: 0,
+    utilityRadius: 72,
+    powerOutput: 0,
+    waterOutput: 45,
+    size: 5.4,
+    landValueBonus: 2,
+    requiresRoad: false,
     category: 'utility',
   },
   incinerator: {

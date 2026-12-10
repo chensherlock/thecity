@@ -1,7 +1,69 @@
 export type TerrainPreset = 'valley' | 'plains' | 'island' | 'hills';
+export type TerrainBiome = 'temperate' | 'tropical' | 'arid' | 'alpine' | 'polar';
 export type MapSizeOption = 240 | 320 | 440;
 export type TerraformMode = 'raise' | 'lower' | 'flatten' | 'water' | 'smooth';
 export type TerraformBrushSize = 'sm' | 'md' | 'lg';
+
+export const BIOME_LABELS: Record<TerrainBiome, string> = {
+  temperate: '溫帶綠谷',
+  tropical: '熱帶海岸',
+  arid: '乾燥沙丘',
+  alpine: '高山林地',
+  polar: '極地苔原',
+};
+
+export function inferBiomeFromPreset(preset: TerrainPreset): TerrainBiome {
+  switch (preset) {
+    case 'island':
+      return 'tropical';
+    case 'hills':
+      return 'alpine';
+    case 'valley':
+    case 'plains':
+    default:
+      return 'temperate';
+  }
+}
+
+export function inferBiomeFromLocation(
+  lat: number,
+  lon: number,
+  avgLandMeters?: number,
+  maxMeters?: number,
+): TerrainBiome {
+  const absLat = Math.abs(lat);
+  if (absLat >= 60) {
+    return 'polar';
+  }
+  if (
+    (maxMeters !== undefined && maxMeters >= 2400) ||
+    (avgLandMeters !== undefined && avgLandMeters >= 1350)
+  ) {
+    return 'alpine';
+  }
+  // Major mountain belts (Alps, Tibet/Himalayas, Andes)
+  if (
+    (lat >= 44 && lat <= 48 && lon >= 5 && lon <= 17) ||
+    (lat >= 26 && lat <= 39 && lon >= 72 && lon <= 103) ||
+    (lat >= -45 && lat <= -5 && lon >= -78 && lon <= -65)
+  ) {
+    return 'alpine';
+  }
+  // Major arid / desert belts (Sahara/Arabia/Iran, Outback, US SW, Gobi, Atacama)
+  if (
+    (lat >= 15 && lat <= 35 && lon >= -17 && lon <= 65) ||
+    (lat >= -32 && lat <= -18 && lon >= 114 && lon <= 143) ||
+    (lat >= 25 && lat <= 38 && lon >= -120 && lon <= -103) ||
+    (lat >= 36 && lat <= 45 && lon >= 75 && lon <= 108) ||
+    (lat >= -28 && lat <= -15 && lon >= -74 && lon <= -67)
+  ) {
+    return 'arid';
+  }
+  if (absLat <= 23.8) {
+    return 'tropical';
+  }
+  return 'temperate';
+}
 
 export const TERRAFORM_BRUSH_RADII: Record<TerraformBrushSize, number> = {
   sm: 10,
@@ -86,6 +148,8 @@ export class TerrainData {
   public readonly seed: number;
   public readonly gridSegments: number;
   public readonly gridCols: number;
+  public biome: TerrainBiome;
+  public isRealWorld = false;
   public version = 0;
 
   private readonly perm: Uint8Array;
@@ -110,6 +174,7 @@ export class TerrainData {
     this.halfSize = size / 2;
     this.seed = seed;
     this.preset = preset;
+    this.biome = inferBiomeFromPreset(preset);
     this.gridSegments = Math.round(size * 0.4);
     this.gridCols = this.gridSegments + 1;
 

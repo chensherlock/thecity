@@ -42,6 +42,7 @@ const LANE_OFFSETS: Record<RoadType, number[]> = {
   road_elevated: [1.15, 3.1],
   road_ramp: [1.25],
   road_tunnel: [1.45],
+  road_mountain_tunnel: [1.45],
   metro_track: [1.25],
 };
 

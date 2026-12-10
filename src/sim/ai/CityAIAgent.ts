@@ -1,6 +1,7 @@
 import type { WorldState } from '../WorldState';
 import { closestPointOnQuadBezier, evalQuadBezier, evalQuadBezierTangent } from '../road/BezierMath';
 import { isGroundRoadType } from '../road/RoadElevation';
+import { planRoadRouteSuggestions } from '../road/RoadRoutePlanner';
 import { ROAD_SPECS, type RoadType, type Vec2 } from '../road/RoadTypes';
 import { SERVICE_SPECS, type ServiceType } from '../services/ServiceTypes';
 import type { ActiveZoneType } from '../zoning/ZoneTypes';
@@ -56,13 +57,13 @@ export const AI_STRATEGY_META: AIStrategyMeta[] = [
   {
     id: 'industrial_boom',
     label: '工業經濟',
-    subtitle: '高產能電廠、重工出口與高架貨運路網',
+    subtitle: '高產能電廠、重工出口與主幹道貨運路網',
     accent: 'text-orange-300',
   },
   {
     id: 'transit_metro',
-    label: '軌道都會',
-    subtitle: '四線大道、高架橋與捷運公車立體路網',
+    label: '立體聯運',
+    subtitle: '四線大道、自動跨河大橋與渡輪航空樞紐',
     accent: 'text-sky-300',
   },
 ];
@@ -96,6 +97,8 @@ export class CityAIAgent {
   private nextLogId = 1;
   private rngState = 202612;
   private lastTaxTick = -120;
+  private lastDrainTick = -60;
+  private currentTickCount = 0;
 
   private rand(): number {
     this.rngState = (this.rngState * 1664525 + 1013904223) >>> 0;
@@ -115,6 +118,8 @@ export class CityAIAgent {
     this.actionsCount = 0;
     this.recentLogs = [];
     this.lastTaxTick = -120;
+    this.lastDrainTick = -60;
+    this.currentTickCount = 0;
     this.statusText = this.config.enabled ? '準備規劃新城市...' : '待機中（未啟用）';
   }
 
@@ -140,13 +145,20 @@ export class CityAIAgent {
 
   public tick(world: WorldState, tickCount: number): boolean {
     if (!this.config.enabled) return false;
+    this.currentTickCount = tickCount;
 
     if (this.config.autoTax && tickCount - this.lastTaxTick >= 120) {
       this.lastTaxTick = tickCount;
       this.maybeTuneTaxes(world);
     }
 
-    const interval = PACE_TICKS[this.config.pace];
+    const hasEmergency =
+      world.emergency.incidents.size > 0 ||
+      world.emergency.activeDisaster !== null ||
+      world.floodedSegments.size > 0;
+    const interval = hasEmergency
+      ? Math.min(PACE_TICKS[this.config.pace], 10)
+      : PACE_TICKS[this.config.pace];
     if (tickCount % interval !== 0) return false;
     return this.executeStep(world);
   }
@@ -156,8 +168,18 @@ export class CityAIAgent {
     const effectiveUtilityBudget = world.isUnlimitedMoney()
       ? 999_999_999
       : Math.max(spendable, world.treasury);
-    const effectiveBuildBudget = world.isUnlimitedMoney() ? 999_999_999 : spendable;
+    // Allow bootstrap construction down to a $400 safety floor before buildings generate tax income
+    const bootstrapSpendable =
+      world.zones.buildings.size < 6
+        ? Math.max(spendable, Math.max(0, world.treasury - 400))
+        : spendable;
+    const effectiveBuildBudget = world.isUnlimitedMoney() ? 999_999_999 : bootstrapSpendable;
     const util = world.services.utilities;
+
+    // 0) Active disasters, fires, accidents, crimes & road/tunnel flooding take top priority
+    if (world.roads.segments.size > 0 && this.handleEmergenciesAndDisasters(world, effectiveUtilityBudget)) {
+      return true;
+    }
 
     // 1) Critical power, water, and waste infrastructure (can dip into reserve when needed)
     if (util.powerDemand >= util.powerSupply * 0.85 || util.unpoweredCount > 0) {
@@ -168,6 +190,14 @@ export class CityAIAgent {
     }
     if (util.waterDemand >= util.waterSupply * 0.85 || util.unwateredCount > 0) {
       const anchor = this.findFirstShortagePos(world, 'water');
+      if (
+        util.waterDemand > 180 &&
+        effectiveUtilityBudget >= SERVICE_SPECS.desalination_plant.cost &&
+        this.tryPlaceServiceNearCity(world, 'desalination_plant', effectiveUtilityBudget, false, anchor)
+      ) {
+        this.pushLog(world, 'utility', '興建海水淡化廠提供大量穩定自來水');
+        return true;
+      }
       const preferPlant =
         util.waterDemand > 110 && effectiveUtilityBudget >= SERVICE_SPECS.water_treatment.cost;
       if (
@@ -179,6 +209,10 @@ export class CityAIAgent {
       }
       if (this.tryPlaceServiceNearCity(world, 'water', effectiveUtilityBudget, false, anchor)) {
         this.pushLog(world, 'utility', '興建水塔以穩定供水負載');
+        return true;
+      }
+      if (this.tryPlaceServiceNearCity(world, 'water_well', effectiveUtilityBudget, false, anchor)) {
+        this.pushLog(world, 'utility', '開鑿水井補充區域供水');
         return true;
       }
     }
@@ -198,10 +232,14 @@ export class CityAIAgent {
 
     // 2) Starter road if map is empty
     if (world.roads.segments.size === 0) {
-      if (this.tryBuildStarterRoad(world, effectiveUtilityBudget)) {
+      const starterResult = this.tryBuildStarterRoad(world, effectiveUtilityBudget);
+      if (starterResult === 'built') {
         return true;
       }
-      this.statusText = '等待資金以鋪設首條幹道';
+      this.statusText =
+        starterResult === 'no_funds'
+          ? '等待資金以鋪設首條幹道'
+          : '尋找並整平地形以鋪設首條幹道';
       return false;
     }
 
@@ -228,19 +266,7 @@ export class CityAIAgent {
       return true;
     }
 
-    // 5) Elevated viaduct for transit_metro / industrial_boom strategies
-    if (
-      (this.config.strategy === 'transit_metro' || this.config.strategy === 'industrial_boom') &&
-      effectiveBuildBudget >= 4200 &&
-      world.roads.segments.size >= 8 &&
-      !this.hasRoadType(world, 'road_elevated')
-    ) {
-      if (this.tryBuildElevatedViaduct(world, effectiveBuildBudget)) {
-        return true;
-      }
-    }
-
-    // 6) Public transit (buses & metro lines)
+    // 5) Water/air/bus transit (bus stops, ferry pier, helipad, airport)
     if (this.config.allowTransit && effectiveBuildBudget >= SERVICE_SPECS.bus_stop.cost) {
       if (this.tryExpandTransit(world, effectiveBuildBudget)) {
         return true;
@@ -261,10 +287,105 @@ export class CityAIAgent {
       }
     }
 
-    this.statusText =
-      effectiveBuildBudget <= 0
+    const activeEmergency =
+      world.emergency.incidents.size > 0 || world.emergency.activeDisaster !== null;
+    this.statusText = activeEmergency
+      ? '災害應變中：警消救護單位已出動處理'
+      : effectiveBuildBudget <= 0
         ? `保留資金 $${this.config.reserveBudget.toLocaleString()}，等待稅收累積`
         : '城市運作平穩，持續觀察需求變化';
+    return false;
+  }
+
+  private handleEmergenciesAndDisasters(world: WorldState, budget: number): boolean {
+    // 1) Drain road/tunnel floodwaters automatically (rain, storm surge, or tunnel flooding)
+    if (
+      world.floodedSegments.size > 0 &&
+      this.currentTickCount - this.lastDrainTick >= 16 &&
+      (world.isUnlimitedMoney() || budget >= 220)
+    ) {
+      const drainRes = world.deployEmergencyDrainage();
+      if (drainRes.ok) {
+        this.lastDrainTick = this.currentTickCount;
+        this.pushLog(world, 'civic', '啟動緊急抽水機組排除道路與隧道積水');
+        return true;
+      }
+    }
+
+    // 2) Dispatch any waiting incidents using existing emergency stations
+    if (world.emergency.incidents.size > 0) {
+      world.emergency.dispatchPending(world);
+
+      for (const inc of world.emergency.incidents.values()) {
+        if (inc.status !== 'reported') continue;
+        const candidates: ServiceType[] =
+          inc.kind === 'fire'
+            ? ['fire']
+            : inc.kind === 'accident'
+              ? world.population >= 60 && budget >= SERVICE_SPECS.hospital.cost
+                ? ['hospital', 'clinic']
+                : ['clinic', 'hospital']
+              : ['police'];
+
+        for (const svcType of candidates) {
+          if (budget < SERVICE_SPECS[svcType].cost) continue;
+          if (
+            this.tryPlaceServiceNearCity(world, svcType, budget, false, { x: inc.x, z: inc.z })
+          ) {
+            world.emergency.dispatchPending(world);
+            const actionMsg =
+              inc.kind === 'fire'
+                ? '緊急興建消防局並派遣消防車搶救火災'
+                : inc.kind === 'accident'
+                  ? `緊急興建${SERVICE_SPECS[svcType].label}並派遣救護車支援`
+                  : '緊急興建警察局並派遣警車處理治安事件';
+            this.pushLog(world, 'civic', actionMsg);
+            return true;
+          }
+        }
+      }
+    }
+
+    // 3) Proactive defense when a natural disaster is active (earthquake / wildfire / tornado / typhoon)
+    const disaster = world.emergency.activeDisaster;
+    if (disaster) {
+      const needFire =
+        (disaster.kind === 'wildfire' ||
+          disaster.kind === 'earthquake' ||
+          disaster.kind === 'tornado') &&
+        this.countServices(world, 'fire') === 0;
+      if (needFire && budget >= SERVICE_SPECS.fire.cost) {
+        if (this.tryPlaceServiceNearCity(world, 'fire', budget, false)) {
+          world.emergency.dispatchPending(world);
+          this.pushLog(world, 'civic', `因應${disaster.label}，緊急增設消防局待命救災`);
+          return true;
+        }
+      }
+
+      const needMed =
+        (disaster.kind === 'earthquake' || disaster.kind === 'tornado') &&
+        this.countServices(world, 'clinic') === 0 &&
+        this.countServices(world, 'hospital') === 0;
+      if (needMed && budget >= SERVICE_SPECS.clinic.cost) {
+        if (this.tryPlaceServiceNearCity(world, 'clinic', budget, false)) {
+          world.emergency.dispatchPending(world);
+          this.pushLog(world, 'civic', `因應${disaster.label}，增設醫療診所收治傷患`);
+          return true;
+        }
+      }
+
+      const needPolice =
+        (disaster.kind === 'earthquake' || disaster.kind === 'tornado') &&
+        this.countServices(world, 'police') === 0;
+      if (needPolice && budget >= SERVICE_SPECS.police.cost) {
+        if (this.tryPlaceServiceNearCity(world, 'police', budget, false)) {
+          world.emergency.dispatchPending(world);
+          this.pushLog(world, 'civic', `因應${disaster.label}，增設警察局維持災區秩序`);
+          return true;
+        }
+      }
+    }
+
     return false;
   }
 
@@ -318,13 +439,6 @@ export class CityAIAgent {
       world.setTaxRate('industrial', targetI);
       this.pushLog(world, 'tax', `調整稅率為 住${targetR}% / 商${targetC}% / 工${targetI}%`);
     }
-  }
-
-  private hasRoadType(world: WorldState, type: RoadType): boolean {
-    for (const seg of world.roads.segments.values()) {
-      if (seg.type === type) return true;
-    }
-    return false;
   }
 
   private countServices(world: WorldState, type: ServiceType): number {
@@ -385,7 +499,7 @@ export class CityAIAgent {
       anchors.push(anchorPoint);
     } else {
       for (const seg of world.roads.segments.values()) {
-        if (type === 'metro_station' ? seg.type !== 'metro_track' : !isGroundRoadType(seg.type)) {
+        if (!isGroundRoadType(seg.type)) {
           continue;
         }
         const curve = world.roads.getSegmentCurve(seg);
@@ -462,36 +576,90 @@ export class CityAIAgent {
     return false;
   }
 
-  private tryBuildStarterRoad(world: WorldState, budget: number): boolean {
-    const roadType: RoadType = budget >= 1600 ? 'road_4lane' : 'road_2lane';
-    const lengths = [32, 28];
+  private tryBuildStarterRoad(
+    world: WorldState,
+    budget: number,
+  ): 'built' | 'no_funds' | 'no_terrain' {
+    if (budget < 180 && !world.isUnlimitedMoney()) {
+      return 'no_funds';
+    }
+
+    const bound = world.terrain.halfSize - 26;
+    const centers: Array<{ x: number; z: number; score: number }> = [];
+    for (const r of [0, 18, 36, 56, 80, 108, 136]) {
+      if (r > bound) break;
+      const steps = r === 0 ? 1 : r <= 40 ? 8 : 14;
+      for (let k = 0; k < steps; k++) {
+        const ang = (k * Math.PI * 2) / steps;
+        const cx = Math.cos(ang) * r;
+        const cz = Math.sin(ang) * r;
+        if (Math.abs(cx) > bound || Math.abs(cz) > bound) continue;
+        if (!world.terrain.isBuildable(cx, cz)) continue;
+        const slope = world.terrain.getSlopeAt(cx, cz);
+        centers.push({ x: cx, z: cz, score: -slope * 120 - r * 0.25 });
+      }
+    }
+    centers.sort((a, b) => b.score - a.score);
+
+    const primaryType: RoadType = budget >= 1600 ? 'road_4lane' : 'road_2lane';
+    const lengths = [34, 24, 18];
     const angles = [0, Math.PI / 2, Math.PI / 4, -Math.PI / 4];
 
-    for (const len of lengths) {
-      const half = len * 0.5;
-      for (const ang of angles) {
-        const start = { x: -Math.cos(ang) * half, z: -Math.sin(ang) * half };
-        const end = { x: Math.cos(ang) * half, z: Math.sin(ang) * half };
-        const control = { x: 0, z: 0 };
-        const res = world.buildRoad(start, control, end, roadType);
-        if (res.ok) {
-          world.queueNatureClear(res.points, ROAD_SPECS[roadType].totalWidth * 0.5 + 3.0);
-          this.pushLog(world, 'road', `開闢城市首條${ROAD_SPECS[roadType].label}`);
-          return true;
+    for (let cIdx = 0; cIdx < Math.min(24, centers.length); cIdx++) {
+      const center = centers[cIdx];
+      for (const roadType of primaryType === 'road_4lane'
+        ? (['road_4lane', 'road_2lane'] as RoadType[])
+        : (['road_2lane'] as RoadType[])) {
+        for (const len of lengths) {
+          const half = len * 0.5;
+          for (const ang of angles) {
+            const start = { x: center.x - Math.cos(ang) * half, z: center.z - Math.sin(ang) * half };
+            const end = { x: center.x + Math.cos(ang) * half, z: center.z + Math.sin(ang) * half };
+            const control = { x: center.x, z: center.z };
+            const res = world.buildRoad(start, control, end, roadType);
+            if (res.ok) {
+              world.queueNatureClear(res.points, ROAD_SPECS[roadType].totalWidth * 0.5 + 3.0);
+              this.pushLog(world, 'road', `開闢城市首條${ROAD_SPECS[roadType].label}`);
+              return 'built';
+            }
+          }
         }
       }
     }
 
-    // Fallback to 2-lane if 4-lane was too pricey
-    if (roadType === 'road_4lane' && budget >= 400) {
-      const res = world.buildRoad({ x: -16, z: 0 }, { x: 0, z: 0 }, { x: 16, z: 0 }, 'road_2lane');
-      if (res.ok) {
-        world.queueNatureClear(res.points, ROAD_SPECS.road_2lane.totalWidth * 0.5 + 3.0);
-        this.pushLog(world, 'road', '開闢城市首條雙線道路');
-        return true;
+    // Terraform fallback: find driest land point closest to center, flatten, and retry
+    if (this.config.allowTerraform && budget >= 260) {
+      let bestDry: Vec2 | null = null;
+      let bestDist = Infinity;
+      for (let z = -bound; z <= bound; z += 14) {
+        for (let x = -bound; x <= bound; x += 14) {
+          if (world.terrain.getHeightAt(x, z) >= world.terrain.waterLevel + 0.45) {
+            const d = Math.hypot(x, z);
+            if (d < bestDist) {
+              bestDist = d;
+              bestDry = { x, z };
+            }
+          }
+        }
+      }
+      if (bestDry) {
+        const targetH = Math.max(
+          world.terrain.waterLevel + 0.8,
+          world.terrain.getHeightAt(bestDry.x, bestDry.z),
+        );
+        world.terraform(bestDry, 18, 'flatten', targetH);
+        const start = { x: bestDry.x - 10, z: bestDry.z };
+        const end = { x: bestDry.x + 10, z: bestDry.z };
+        const res = world.buildRoad(start, bestDry, end, 'road_2lane');
+        if (res.ok) {
+          world.queueNatureClear(res.points, ROAD_SPECS.road_2lane.totalWidth * 0.5 + 3.0);
+          this.pushLog(world, 'road', '整平地基並開闢城市首條雙線道路');
+          return 'built';
+        }
       }
     }
-    return false;
+
+    return budget < 400 && !world.isUnlimitedMoney() ? 'no_funds' : 'no_terrain';
   }
 
   private hasNearbyParallelRoad(
@@ -639,8 +807,17 @@ export class CityAIAgent {
       return Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z);
     });
 
-    const angles = [0, Math.PI / 2, Math.PI, -Math.PI / 2];
-    const lengths = [32, 28];
+    const angles = [
+      0,
+      Math.PI / 2,
+      Math.PI,
+      -Math.PI / 2,
+      Math.PI / 4,
+      (Math.PI * 3) / 4,
+      -(Math.PI * 3) / 4,
+      -Math.PI / 4,
+    ];
+    const lengths = [32, 24, 18];
 
     for (let idx = 0; idx < Math.min(10, groundNodes.length); idx++) {
       const node = groundNodes[idx];
@@ -692,7 +869,34 @@ export class CityAIAgent {
             check = world.roads.validateDraft(start, control, end, roadType, world.terrain, world.treasury);
           }
 
-          if (!check.valid) continue;
+          if (!check.valid) {
+            const suggestions = planRoadRouteSuggestions(
+              start,
+              end,
+              roadType,
+              world.roads,
+              world.terrain,
+              budget,
+              0,
+              check.reason,
+            );
+            const feasible = suggestions.find((s) => s.affordable);
+            if (feasible) {
+              const prevLots = world.zones.lots.size;
+              const routeRes = world.buildRoadRoute(feasible.segments);
+              if (routeRes.ok) {
+                world.queueNatureClear(routeRes.points, ROAD_SPECS[roadType].totalWidth * 0.5 + 3.0);
+                const gained = world.zones.lots.size - prevLots;
+                this.pushLog(
+                  world,
+                  'road',
+                  `採用${feasible.label}延伸路網${gained > 0 ? `（新增 ${gained} 塊開發地）` : ''}`,
+                );
+                return true;
+              }
+            }
+            continue;
+          }
 
           const prevLots = world.zones.lots.size;
           const res = world.buildRoad(start, control, end, roadType);
@@ -708,48 +912,6 @@ export class CityAIAgent {
           }
         }
       }
-    }
-    return false;
-  }
-
-  private tryBuildElevatedViaduct(world: WorldState, budget: number): boolean {
-    const groundNodes = Array.from(world.roads.nodes.values()).filter((n) =>
-      world.roads.getConnectedSegments(n.id).some((s) => isGroundRoadType(s.type)),
-    );
-    if (groundNodes.length < 2) return false;
-
-    let bestPair: { a: Vec2; b: Vec2; dist: number } | null = null;
-    for (let i = 0; i < groundNodes.length; i++) {
-      for (let j = i + 1; j < groundNodes.length; j++) {
-        const na = groundNodes[i];
-        const nb = groundNodes[j];
-        const d = Math.hypot(nb.x - na.x, nb.z - na.z);
-        if (d < 48 || d > 115) continue;
-        if (!bestPair || d > bestPair.dist) {
-          bestPair = { a: { x: na.x, z: na.z }, b: { x: nb.x, z: nb.z }, dist: d };
-        }
-      }
-    }
-    if (!bestPair) return false;
-
-    const mid = {
-      x: (bestPair.a.x + bestPair.b.x) * 0.5,
-      z: (bestPair.a.z + bestPair.b.z) * 0.5,
-    };
-    const check = world.roads.validateDraft(
-      bestPair.a,
-      mid,
-      bestPair.b,
-      'road_elevated',
-      world.terrain,
-      budget,
-    );
-    if (!check.valid) return false;
-
-    const res = world.buildRoad(bestPair.a, mid, bestPair.b, 'road_elevated');
-    if (res.ok) {
-      this.pushLog(world, 'road', `興建跨區高架橋（${Math.round(bestPair.dist)}m）疏導車流`);
-      return true;
     }
     return false;
   }
@@ -890,82 +1052,27 @@ export class CityAIAgent {
     const busStops = Array.from(world.services.buildings.values()).filter(
       (s) => s.type === 'bus_stop',
     );
-    const popForBus =
-      this.config.strategy === 'transit_metro' || this.config.strategy === 'green_eco' ? 16 : 28;
-    const targetBusStops = Math.min(5, Math.max(2, Math.floor(world.roads.segments.size / 3)));
-
+    const targetBusStops = Math.min(4, Math.max(2, Math.floor(world.roads.segments.size / 3)));
     if (
-      world.population >= popForBus &&
+      world.population >= 18 &&
       busStops.length < targetBusStops &&
       budget >= SERVICE_SPECS.bus_stop.cost
     ) {
-      // Find a ground road midpoint at least 30m away from existing bus stops
       for (const seg of world.roads.segments.values()) {
         if (!isGroundRoadType(seg.type)) continue;
         const curve = world.roads.getSegmentCurve(seg);
         const mid = evalQuadBezier(curve.p0, curve.p1, curve.p2, 0.5);
-        const tooClose = busStops.some((b) => Math.hypot(b.x - mid.x, b.z - mid.z) < 30);
-        if (tooClose) continue;
+        if (busStops.some((b) => Math.hypot(b.x - mid.x, b.z - mid.z) < 30)) continue;
         if (this.tryPlaceServiceNearCity(world, 'bus_stop', budget, false, mid)) {
-          this.pushLog(world, 'transit', '增設公車站完善大眾運輸路網');
+          this.pushLog(world, 'transit', '增設公車站載運市民通勤');
           return true;
         }
-      }
-    }
-
-    // Metro line & stations
-    const popForMetro = this.config.strategy === 'transit_metro' ? 32 : 68;
-    if (world.population < popForMetro) return false;
-
-    const metroSegs = Array.from(world.roads.segments.values()).filter(
-      (s) => s.type === 'metro_track',
-    );
-    if (metroSegs.length === 0 && budget >= 6500) {
-      // Build an elevated metro corridor spanning across the city
-      const span = Math.min(76, Math.round(world.terrain.halfSize * 0.48));
-      const candidates: Array<[Vec2, Vec2]> = [
-        [
-          { x: -span, z: -12 },
-          { x: span, z: -12 },
-        ],
-        [
-          { x: -12, z: -span },
-          { x: -12, z: span },
-        ],
-      ];
-      for (const [start, end] of candidates) {
-        const mid = { x: (start.x + end.x) * 0.5, z: (start.z + end.z) * 0.5 };
-        const check = world.roads.validateDraft(
-          start,
-          mid,
-          end,
-          'metro_track',
-          world.terrain,
-          budget,
-        );
-        if (!check.valid) continue;
-        const res = world.buildRoad(start, mid, end, 'metro_track');
-        if (res.ok) {
-          this.pushLog(world, 'transit', '鋪設高架捷運幹線軌道');
-          return true;
-        }
-      }
-    }
-
-    const metroStations = this.countServices(world, 'metro_station');
-    if (metroSegs.length > 0 && metroStations < 2 && budget >= SERVICE_SPECS.metro_station.cost) {
-      const seg = metroSegs[metroStations % metroSegs.length];
-      const curve = world.roads.getSegmentCurve(seg);
-      const anchor = evalQuadBezier(curve.p0, curve.p1, curve.p2, metroStations === 0 ? 0.25 : 0.75);
-      if (this.tryPlaceServiceNearCity(world, 'metro_station', budget, false, anchor)) {
-        this.pushLog(world, 'transit', '啟用捷運車站串聯城市通勤');
-        return true;
       }
     }
 
     // Ferry pier along waterfront
     if (
-      world.population >= 30 &&
+      world.population >= 20 &&
       this.countServices(world, 'ferry_pier') < 2 &&
       budget >= SERVICE_SPECS.ferry_pier.cost
     ) {

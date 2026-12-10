@@ -120,6 +120,8 @@ export class WeatherSystem {
   public tideOffset = 0;
   public tideLevel = 0;
   public tideLabel = '漲潮';
+  public stormSurge = 0;
+  private stormSurgeTarget = 0;
 
   private seqIdx = 0;
   private cycleTimer = 68;
@@ -144,6 +146,10 @@ export class WeatherSystem {
         this.lightningCooldown = 1.6;
       }
     }
+  }
+
+  public setStormSurgeTarget(target: number): void {
+    this.stormSurgeTarget = Math.max(0, Math.min(1.5, target));
   }
 
   public consumeThunderTrigger(): boolean {
@@ -191,19 +197,24 @@ export class WeatherSystem {
 
     // Gradual snow accumulation & natural thaw
     if (this.snowIntensity > 0.1) {
-      const rate = 0.01 + this.snowIntensity * 0.018;
+      const rate = 0.015 + this.snowIntensity * 0.022;
       this.snowAccumulation = Math.min(1, this.snowAccumulation + rate * safeDt);
     } else if (this.snowAccumulation > 0) {
       const meltRate = 0.008 + this.heatHaze * 0.045 + this.rainIntensity * 0.025;
       this.snowAccumulation = Math.max(0, this.snowAccumulation - meltRate * safeDt);
     }
 
-    // Semi-diurnal tidal cycle (120 sim seconds per full high/low cycle)
+    // Semi-diurnal tidal cycle (120 sim seconds per full high/low cycle) + storm surge
     this.tidalTime += safeDt;
     const tidePhase = this.tidalTime * ((Math.PI * 2) / 120);
     this.tideLevel = Math.sin(tidePhase);
-    this.tideOffset = this.tideLevel * 0.54;
-    if (this.tideLevel >= 0.72) {
+    const autoSurge = this.rainIntensity > 0.62 ? (this.rainIntensity - 0.62) * 1.1 : 0;
+    const targetSurge = Math.max(this.stormSurgeTarget, autoSurge);
+    this.stormSurge = lerp(this.stormSurge, targetSurge, Math.min(1, safeDt * 0.35));
+    this.tideOffset = this.tideLevel * 0.54 + this.stormSurge;
+    if (this.tideOffset >= 0.85) {
+      this.tideLabel = '暴潮漲潮';
+    } else if (this.tideLevel >= 0.72) {
       this.tideLabel = '滿潮';
     } else if (this.tideLevel <= -0.72) {
       this.tideLabel = '乾潮';
@@ -274,6 +285,8 @@ export class WeatherSystem {
     this.tideOffset = 0;
     this.tideLevel = 0;
     this.tideLabel = '漲潮';
+    this.stormSurge = 0;
+    this.stormSurgeTarget = 0;
     this.tidalTime = 0;
     this.seqIdx = 0;
     this.cycleTimer = 68;

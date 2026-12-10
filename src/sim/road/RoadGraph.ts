@@ -14,6 +14,7 @@ import {
   getMetroDeckY,
   getNodeDeckY,
   isGroundRoadType,
+  isTunnelRoadType,
 } from './RoadElevation';
 import {
   ROAD_SPECS,
@@ -83,10 +84,10 @@ export class RoadGraph {
   }
 
   private canSnapSegmentType(draftType: RoadType, targetType: RoadType): boolean {
-    if (targetType === 'road_tunnel') return false;
+    if (isTunnelRoadType(targetType)) return false;
     if (draftType === 'metro_track') return targetType === 'metro_track';
     if (targetType === 'metro_track') return false;
-    if (draftType === 'road_tunnel') {
+    if (isTunnelRoadType(draftType)) {
       return isGroundRoadType(targetType) || targetType === 'road_ramp';
     }
     if (isGroundRoadType(draftType)) {
@@ -100,7 +101,7 @@ export class RoadGraph {
     const isMetro = this.isNodeMetro(nodeId);
     if (draftType === 'metro_track') return isMetro;
     if (isMetro) return false;
-    if (isGroundRoadType(draftType) || draftType === 'road_tunnel') {
+    if (isGroundRoadType(draftType) || isTunnelRoadType(draftType)) {
       return !this.isNodeElevatedOnly(nodeId);
     }
     return true;
@@ -225,7 +226,7 @@ export class RoadGraph {
     const endSnap = this.findSnapTarget(end, { roadType: type });
     const startH = terrain.getHeightAt(start.x, start.z);
     const endH = terrain.getHeightAt(end.x, end.z);
-    const allowOverWaterEndpoint = !isGroundRoadType(type) && type !== 'road_tunnel';
+    const allowOverWaterEndpoint = !isGroundRoadType(type) && !isTunnelRoadType(type);
     if (
       (!allowOverWaterEndpoint || startSnap.kind === 'ground') &&
       startH < terrain.waterLevel + 0.35
@@ -239,18 +240,28 @@ export class RoadGraph {
       return { valid: false, reason: '道路端點不可位於水中', length: 0, cost: 0, isBridge: false };
     }
 
+    const isTunnel = isTunnelRoadType(type);
     const length = approxQuadBezierLength(start, control, end);
-    const minLen = type === 'road_tunnel' ? 18 : 5;
+    const minLen = isTunnel ? 18 : 5;
     if (length < minLen) {
       return {
         valid: false,
-        reason: type === 'road_tunnel' ? '隧道過短（至少 18m）' : '路段過短',
+        reason: isTunnel ? '隧道過短（至少 18m）' : '路段過短',
         length,
         cost: 0,
         isBridge: false,
       };
     }
-    const maxLen = type === 'road_bridge' ? 200 : type === 'road_tunnel' ? 220 : 140;
+    const maxLen =
+      type === 'road_bridge'
+        ? 200
+        : type === 'road_mountain_tunnel'
+          ? 240
+          : type === 'road_tunnel'
+            ? 220
+            : type === 'road_2lane' || type === 'road_4lane'
+              ? 180
+              : 140;
     if (length > maxLen) {
       return { valid: false, reason: '路段過長', length, cost: 0, isBridge: false };
     }
@@ -272,7 +283,25 @@ export class RoadGraph {
     }
 
     let isWaterSpan = false;
-    const maxSlope = isGroundRoadType(type) && type !== 'road_bridge' ? 0.38 : 0.58;
+    let isViaductSpan = false;
+    const isAutoRoad = type === 'road_2lane' || type === 'road_4lane';
+    const startDeckY = getGroundRoadDeckY(start.x, start.z, terrain);
+    const endDeckY = getGroundRoadDeckY(end.x, end.z, terrain);
+    if (
+      type === 'road_mountain_tunnel' &&
+      Math.abs(endDeckY - startDeckY) / Math.max(1, length) > 0.28
+    ) {
+      return { valid: false, reason: '隧道端點高低差過大', length, cost: 0, isBridge: false };
+    }
+    if (
+      !isTunnel &&
+      isGroundRoadType(type) &&
+      Math.abs(endDeckY - startDeckY) / Math.max(1, length) > 0.36
+    ) {
+      return { valid: false, reason: '坡度過陡', length, cost: 0, isBridge: false };
+    }
+
+    const maxSlope = isAutoRoad ? 0.42 : isGroundRoadType(type) && type !== 'road_bridge' ? 0.38 : 0.58;
     const samples = 12;
     for (let i = 0; i <= samples; i++) {
       const t = i / samples;
@@ -280,22 +309,26 @@ export class RoadGraph {
       if (!inBounds(pt)) {
         return { valid: false, reason: '超出可建範圍', length, cost: 0, isBridge: false };
       }
-      if (type === 'road_tunnel') continue;
+      if (isTunnel) continue;
       const h = terrain.getHeightAt(pt.x, pt.z);
+      const chordT = t * t * (3 - 2 * t);
+      const chordY = startDeckY + (endDeckY - startDeckY) * chordT;
       if (h < terrain.waterLevel + 0.25) {
         isWaterSpan = true;
+      } else if (isAutoRoad && chordY - (h + 0.24) > 1.75) {
+        isViaductSpan = true;
       } else if (terrain.getSlopeAt(pt.x, pt.z) > maxSlope) {
         return { valid: false, reason: '坡度過陡', length, cost: 0, isBridge: false };
       }
     }
 
     const isBridge =
-      type === 'road_tunnel'
+      isTunnel
         ? false
-        : isWaterSpan || type === 'road_bridge' || !isGroundRoadType(type);
+        : isWaterSpan || isViaductSpan || type === 'road_bridge' || !isGroundRoadType(type);
     const spec = ROAD_SPECS[type];
     const bridgeMult =
-      isWaterSpan && (type === 'road_2lane' || type === 'road_4lane') ? 1.6 : 1;
+      (isWaterSpan || isViaductSpan) && isAutoRoad ? 1.45 : 1;
     const cost = Math.round(length * spec.costPerMeter * bridgeMult);
     if (treasury < cost) {
       return { valid: false, reason: '資金不足', length, cost, isBridge };
@@ -337,6 +370,7 @@ export class RoadGraph {
       control: left.p1,
       type: seg.type,
       length: approxQuadBezierLength(left.p0, left.p1, left.p2),
+      ...(seg.bridgeHeightOffset ? { bridgeHeightOffset: seg.bridgeHeightOffset } : {}),
     });
     this.segments.set(segBId, {
       id: segBId,
@@ -345,6 +379,7 @@ export class RoadGraph {
       control: right.p1,
       type: seg.type,
       length: approxQuadBezierLength(right.p0, right.p1, right.p2),
+      ...(seg.bridgeHeightOffset ? { bridgeHeightOffset: seg.bridgeHeightOffset } : {}),
     });
 
     this.version += 1;
@@ -404,6 +439,7 @@ export class RoadGraph {
     endPos: Vec2,
     type: RoadType,
     terrain: TerrainData,
+    bridgeHeightOffset = 0,
   ): { segmentIds: string[]; totalLength: number; isBridge: boolean } | null {
     const startNode = this.getOrCreateEndpointNode(startPos, terrain, type);
     const endNode = this.getOrCreateEndpointNode(endPos, terrain, type, startNode.id);
@@ -428,7 +464,7 @@ export class RoadGraph {
 
     for (const existing of existingList) {
       if (type === 'road_ramp') break; // Ramps connect at endpoints only; allow passing over/under streets
-      if (type === 'road_tunnel' || existing.type === 'road_tunnel') continue;
+      if (isTunnelRoadType(type) || isTunnelRoadType(existing.type)) continue;
       if (type === 'metro_track' && existing.type !== 'metro_track') continue;
       if (type === 'road_elevated' && existing.type !== 'road_elevated') continue;
       if (isGroundRoadType(type) && !isGroundRoadType(existing.type)) continue;
@@ -502,6 +538,7 @@ export class RoadGraph {
       if (len < 0.5) continue;
 
       const segId = this.genSegId();
+      const clampedHeight = Math.max(0, Math.min(10, Math.round(bridgeHeightOffset * 10) / 10));
       this.segments.set(segId, {
         id: segId,
         startNodeId: a.id,
@@ -509,6 +546,7 @@ export class RoadGraph {
         control: sub.p1,
         type,
         length: len,
+        ...(clampedHeight > 0 ? { bridgeHeightOffset: clampedHeight } : {}),
       });
       createdIds.push(segId);
       totalLength += len;
@@ -517,7 +555,7 @@ export class RoadGraph {
     if (createdIds.length === 0) return null;
 
     let isBridge = false;
-    if (type !== 'road_tunnel') {
+    if (!isTunnelRoadType(type)) {
       for (let i = 0; i <= 12; i++) {
         const pt = evalQuadBezier(p0, p1, p2, i / 12);
         if (terrain.getHeightAt(pt.x, pt.z) < terrain.waterLevel + 0.25) {
@@ -529,6 +567,20 @@ export class RoadGraph {
 
     this.version += 1;
     return { segmentIds: createdIds, totalLength, isBridge };
+  }
+
+  public setSegmentBridgeHeight(segmentId: string, heightOffset: number): boolean {
+    const seg = this.segments.get(segmentId);
+    if (!seg) return false;
+    const clamped = Math.max(0, Math.min(10, Math.round(heightOffset * 10) / 10));
+    if ((seg.bridgeHeightOffset ?? 0) === clamped) return false;
+    if (clamped <= 0) {
+      delete seg.bridgeHeightOffset;
+    } else {
+      seg.bridgeHeightOffset = clamped;
+    }
+    this.version += 1;
+    return true;
   }
 
   public upgradeSegment(

@@ -77,10 +77,12 @@ export class PedestrianSystem {
     zones: ZoneSystem,
     services: ServiceSystem,
     terrain: TerrainData,
+    floodedSegments?: ReadonlyMap<string, { depth: number; reason: string }>,
   ): void {
+    const isBlocked = (segId: string): boolean => Boolean(floodedSegments?.has(segId));
     const groundSegments: RoadSegment[] = [];
     for (const seg of roads.segments.values()) {
-      if (isGroundRoadType(seg.type)) groundSegments.push(seg);
+      if (isGroundRoadType(seg.type) && !isBlocked(seg.id)) groundSegments.push(seg);
     }
 
     if (groundSegments.length === 0) {
@@ -112,7 +114,7 @@ export class PedestrianSystem {
       const preferredSegIds: string[] = [];
       for (const b of zones.buildings.values()) {
         const lot = zones.lots.get(b.lotId);
-        if (lot && roads.segments.has(lot.segmentId)) {
+        if (lot && roads.segments.has(lot.segmentId) && !isBlocked(lot.segmentId)) {
           preferredSegIds.push(lot.segmentId);
         }
       }
@@ -126,7 +128,7 @@ export class PedestrianSystem {
           s.nearestSegmentId
         ) {
           const seg = roads.segments.get(s.nearestSegmentId);
-          if (seg && isGroundRoadType(seg.type)) preferredSegIds.push(seg.id);
+          if (seg && isGroundRoadType(seg.type) && !isBlocked(seg.id)) preferredSegIds.push(seg.id);
         }
       }
 
@@ -181,7 +183,7 @@ export class PedestrianSystem {
     // Advance pedestrians along sidewalks & intersections
     for (const [id, p] of this.pedestrians) {
       const seg = roads.segments.get(p.segmentId);
-      if (!seg || !isGroundRoadType(seg.type)) {
+      if (!seg || !isGroundRoadType(seg.type) || isBlocked(seg.id)) {
         this.pedestrians.delete(id);
         continue;
       }
@@ -199,7 +201,7 @@ export class PedestrianSystem {
         const nodeId = p.t >= 0.95 ? seg.endNodeId : seg.startNodeId;
         const connected = roads
           .getConnectedSegments(nodeId)
-          .filter((s) => isGroundRoadType(s.type));
+          .filter((s) => isGroundRoadType(s.type) && !isBlocked(s.id));
         const others = connected.filter((s) => s.id !== seg.id);
 
         if (others.length > 0) {

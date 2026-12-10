@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { PALETTE } from './Palette';
 import { getProceduralTextures } from './ProceduralTextures';
+import { applySnowShader, setGlobalSnowUniform } from './SnowMaterial';
 import type { ServiceType } from '../sim/services/ServiceTypes';
 import type { SmokeEmitterSpec } from './SmokeTypes';
 
@@ -69,6 +70,8 @@ function getMat(
       hex === PALETTE.shopGlass
     ) {
       civicWindowMaterials.add(mat);
+    } else {
+      applySnowShader(mat);
     }
     if (kind === 'roof') {
       civicRoofBaseColors.set(mat, { color: new THREE.Color(hex), roughness });
@@ -81,6 +84,7 @@ const CIVIC_SNOW_ROOF_COLOR = new THREE.Color(0xeef5fc);
 
 export function setCivicSnowLevel(snow: number): void {
   const s = Math.max(0, Math.min(1, snow));
+  setGlobalSnowUniform(s);
   for (const [mat, base] of civicRoofBaseColors) {
     mat.color.copy(base.color).lerp(CIVIC_SNOW_ROOF_COLOR, s * 0.9);
     mat.roughness = base.roughness + (0.95 - base.roughness) * s;
@@ -742,6 +746,77 @@ function buildWaterTreatment(): THREE.Group {
   return g;
 }
 
+function buildDesalinationPlant(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 10.8, 10.8);
+
+  // Main RO membrane hall
+  addBox(g, 6.2, 3.4, 5.0, -1.6, 1.78, -0.8, 0xe8f1f8, 0.72, 'wall');
+  addBox(g, 6.5, 0.28, 5.3, -1.6, 3.62, -0.8, 0x0284c7, 0.55, 'metal');
+  addBox(g, 4.0, 1.2, 0.16, -1.6, 2.1, 1.78, PALETTE.shopGlass, 0.25, 'windowCom');
+
+  // Pressurized horizontal Reverse-Osmosis vessels
+  for (const rz of [-2.4, -0.6, 1.2]) {
+    const vessel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.46, 0.46, 3.2, 16),
+      getMat(0xdbeafe, 0.35, 0.35, 'metal'),
+    );
+    vessel.rotation.z = Math.PI / 2;
+    vessel.position.set(3.0, 1.05, rz);
+    vessel.castShadow = true;
+    g.add(vessel);
+    addBox(g, 0.28, 0.75, 0.4, 2.0, 0.45, rz, 0x475569, 0.7, 'metal');
+    addBox(g, 0.28, 0.75, 0.4, 4.0, 0.45, rz, 0x475569, 0.7, 'metal');
+  }
+
+  // Clearwater reservoir dome + seawater intake pipelines extending +Z
+  addCylinder(g, 2.0, 2.1, 1.5, -2.5, 0.85, 3.1, 0xcbd5e1, 18, 0.75, 'stone');
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(2.0, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.5),
+    getMat(0x38bdf8, 0.3, 0.2, 'metal'),
+  );
+  dome.position.set(-2.5, 1.6, 3.1);
+  dome.castShadow = true;
+  g.add(dome);
+
+  for (const px of [1.8, 3.2]) {
+    const pipe = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.24, 4.2, 12),
+      getMat(0x0369a1, 0.4, 0.3, 'metal'),
+    );
+    pipe.rotation.x = Math.PI / 2;
+    pipe.position.set(px, 0.55, 3.8);
+    g.add(pipe);
+  }
+
+  return g;
+}
+
+function buildWaterWell(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 4.8, 4.8);
+
+  // Circular stone wellhead + deep water interior
+  addCylinder(g, 1.15, 1.25, 1.05, -0.35, 0.62, 0, 0x94a3b8, 16, 0.9, 'stone');
+  addCylinder(g, 0.82, 0.82, 0.2, -0.35, 0.96, 0, 0x0ea5e9, 16, 0.2);
+
+  // Timber A-frame posts + pitched roof canopy
+  for (const px of [-1.18, 0.48]) {
+    addBox(g, 0.18, 2.15, 0.18, px, 1.6, 0, 0x78350f, 0.85);
+  }
+  addBox(g, 1.8, 0.14, 0.14, -0.35, 2.05, 0, 0x57534e, 0.8, 'metal');
+  const roofL = addBox(g, 1.45, 0.14, 2.2, -0.9, 2.75, 0, 0xb45309, 0.8);
+  roofL.rotation.z = 0.45;
+  const roofR = addBox(g, 1.45, 0.14, 2.2, 0.2, 2.75, 0, 0xb45309, 0.8);
+  roofR.rotation.z = -0.45;
+
+  // Small galvanized pump pressure tank beside the well
+  addCylinder(g, 0.45, 0.45, 1.25, 1.45, 0.72, 0.8, 0x38bdf8, 14, 0.4, 'metal');
+  addBox(g, 0.9, 0.18, 0.18, 0.9, 0.55, 0.4, 0x475569, 0.6, 'metal');
+
+  return g;
+}
+
 function buildFerryPier(): THREE.Group {
   const g = new THREE.Group();
   addPlinth(g, 8.0, 6.0);
@@ -1189,6 +1264,10 @@ export function createCivicMesh(type: ServiceType): THREE.Group {
       return buildWaterTower();
     case 'water_treatment':
       return buildWaterTreatment();
+    case 'desalination_plant':
+      return buildDesalinationPlant();
+    case 'water_well':
+      return buildWaterWell();
     case 'incinerator':
       return buildIncinerator();
     case 'bus_stop':

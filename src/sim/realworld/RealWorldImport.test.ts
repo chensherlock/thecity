@@ -1,21 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { WorldState } from '../WorldState';
-import { REAL_WORLD_CITY_PRESETS } from './CityPresets';
+import { REAL_CITY_MAX_SPAN_METERS, REAL_WORLD_CITY_PRESETS } from './CityPresets';
 import {
   buildOverpassQuery,
   computeBoundingBox,
+  computeMercatorSamplingWindow,
   decodeTerrariumPixel,
+  formatSpanKm,
   latLonToTileFloat,
   latLonToWorld,
   metersPerPixelAtLat,
   parseOverpassResponse,
   pointInPolygon,
   rdpSimplify,
+  recommendedAwsDemZoom,
   recommendedZoomForSpan,
   tileFloatToLatLon,
   worldToLatLon,
   type RealCityMapData,
 } from './OsmParser';
+import { buildCustomTerrainGrid } from './RealCityBuilder';
 
 describe('Real-world OSM & AWS Open Data import', () => {
   it('projects coordinates accurately, decodes AWS Terrarium pixels, and simplifies polylines', () => {
@@ -413,5 +417,41 @@ describe('Real-world OSM & AWS Open Data import', () => {
     expect(summary.roadsBuilt).toBeGreaterThanOrEqual(4);
     expect(summary.buildingsSpawned).toBeGreaterThan(0);
     expect(world.population >= 0).toBe(true);
+  });
+
+  it('supports Earth-scale AWS DEM sampling, zoom scaling, span formatting, and continental relief normalization', () => {
+    expect(REAL_CITY_MAX_SPAN_METERS).toBe(40_075_000);
+    expect(formatSpanKm(2000)).toBe('2.0 km');
+    expect(formatSpanKm(50_000)).toBe('50 km');
+    expect(formatSpanKm(40_075_000)).toBe('40,075 km');
+
+    expect(recommendedZoomForSpan(50_000)).toBe(8);
+    expect(recommendedZoomForSpan(1_000_000)).toBe(4);
+    expect(recommendedZoomForSpan(40_075_000)).toBe(0);
+
+    const localZoom = recommendedAwsDemZoom(25.04, 2_000);
+    const regionalZoom = recommendedAwsDemZoom(25.04, 1_000_000);
+    const earthZoom = recommendedAwsDemZoom(25.04, 40_075_000);
+    expect(localZoom).toBe(13);
+    expect(regionalZoom).toBeGreaterThanOrEqual(1);
+    expect(regionalZoom).toBeLessThan(localZoom);
+    expect(earthZoom).toBeGreaterThanOrEqual(1);
+    expect(earthZoom).toBeLessThanOrEqual(3);
+
+    const earthWin = computeMercatorSamplingWindow(25.04, 121.56, 40_075_000, earthZoom);
+    expect(earthWin.spanTiles).toBeCloseTo(earthWin.n, 2);
+    expect(earthWin.centerTy).toBeCloseTo(earthWin.n * 0.5, 4);
+
+    // Continental relief (>300m range) normalizes smoothly without clipping mountains into a flat plateau
+    const gridCols = 9;
+    const dem = new Float32Array(gridCols * gridCols);
+    for (let i = 0; i < dem.length; i++) {
+      dem[i] = i === 0 ? -50 : i === dem.length - 1 ? 6500 : 120 + i * 30;
+    }
+    const heights = buildCustomTerrainGrid(320, gridCols, dem, [], []);
+    expect(heights[0]).toBeLessThan(0);
+    expect(heights[dem.length - 1]).toBeGreaterThan(15);
+    expect(heights[dem.length - 1]).toBeLessThanOrEqual(18.2);
+    expect(heights[Math.floor(dem.length / 2)]).toBeLessThan(heights[dem.length - 1]);
   });
 });

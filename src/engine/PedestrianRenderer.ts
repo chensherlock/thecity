@@ -32,8 +32,9 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 /**
- * Instanced 3D articulated human pedestrians with head, hair, torso,
- * swinging arms, alternating stride legs with shoes, and occasional backpacks.
+ * Instanced 3D articulated human pedestrians with connected head, hair, torso,
+ * waist/pelvis hip bridge, swinging arms, alternating stride legs with shoes,
+ * and occasional backpacks.
  */
 export class PedestrianRenderer {
   public readonly group = new THREE.Group();
@@ -42,6 +43,7 @@ export class PedestrianRenderer {
   private readonly headGeo: THREE.BufferGeometry;
   private readonly hairGeo: THREE.BufferGeometry;
   private readonly torsoGeo: THREE.BufferGeometry;
+  private readonly pelvisGeo: THREE.BufferGeometry;
   private readonly armGeo: THREE.BufferGeometry;
   private readonly legGeo: THREE.BufferGeometry;
   private readonly packGeo: THREE.BufferGeometry;
@@ -55,6 +57,7 @@ export class PedestrianRenderer {
   private readonly headMesh: THREE.InstancedMesh;
   private readonly hairMesh: THREE.InstancedMesh;
   private readonly torsoMesh: THREE.InstancedMesh;
+  private readonly pelvisMesh: THREE.InstancedMesh;
   private readonly leftArmMesh: THREE.InstancedMesh;
   private readonly rightArmMesh: THREE.InstancedMesh;
   private readonly leftLegMesh: THREE.InstancedMesh;
@@ -66,46 +69,50 @@ export class PedestrianRenderer {
   private readonly tmpColor = new THREE.Color();
 
   constructor() {
-    // 1) Head + slender neck relative to hip/ground root (eye height ~1.52m, total ~1.62m)
-    const neck = new THREE.CylinderGeometry(0.055, 0.065, 0.12, 10);
-    neck.translate(0, 1.32, 0);
+    // 1) Head + slender neck relative to ground root (total height ~1.58m)
+    const neck = new THREE.CylinderGeometry(0.055, 0.068, 0.14, 10);
+    neck.translate(0, 1.30, 0);
     const cranium = new THREE.SphereGeometry(0.125, 16, 12);
     cranium.scale(0.92, 1.06, 0.98);
-    cranium.translate(0, 1.46, 0);
+    cranium.translate(0, 1.44, 0);
     this.headGeo = mergeGeometriesSimple([neck, cranium]);
 
     // 2) Sculpted hair cap / crown
     const hairTop = new THREE.SphereGeometry(0.132, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.62);
     hairTop.scale(0.95, 1.04, 1.03);
-    hairTop.translate(0, 1.47, -0.015);
+    hairTop.translate(0, 1.45, -0.015);
     const hairBack = new RoundedBoxGeometry(0.19, 0.12, 0.09, 2, 0.03);
-    hairBack.translate(0, 1.41, -0.085);
+    hairBack.translate(0, 1.39, -0.085);
     this.hairGeo = mergeGeometriesSimple([hairTop, hairBack]);
 
-    // 3) Tapered jacket / shirt torso + waist + collar trim
-    const chest = new RoundedBoxGeometry(0.36, 0.48, 0.2, 3, 0.065);
-    chest.translate(0, 1.04, 0);
+    // 3) Tapered jacket / shirt torso (spans 0.77..1.27) + collar trim
+    const chest = new RoundedBoxGeometry(0.36, 0.50, 0.21, 3, 0.065);
+    chest.translate(0, 1.02, 0);
     const collar = new THREE.CylinderGeometry(0.095, 0.115, 0.06, 12);
-    collar.translate(0, 1.29, 0);
+    collar.translate(0, 1.275, 0);
     this.torsoGeo = mergeGeometriesSimple([chest, collar]);
 
-    // 4) Articulated arm pivoted at shoulder origin (0, 0, 0) extending downward -Y
-    const sleeve = new THREE.CapsuleGeometry(0.048, 0.3, 5, 10);
-    sleeve.translate(0, -0.19, 0);
-    const hand = new THREE.SphereGeometry(0.044, 10, 8);
-    hand.translate(0, -0.4, 0.02);
+    // 4) Waist & pelvis hip bridge (spans 0.65..0.83, overlapping torso hem and enclosing hip sockets)
+    this.pelvisGeo = new RoundedBoxGeometry(0.33, 0.18, 0.20, 2, 0.055);
+    this.pelvisGeo.translate(0, 0.74, 0);
+
+    // 5) Articulated arm pivoted at shoulder origin (0, 0, 0); top cap extends above pivot into torso
+    const sleeve = new THREE.CapsuleGeometry(0.052, 0.31, 5, 10);
+    sleeve.translate(0, -0.165, 0);
+    const hand = new THREE.SphereGeometry(0.046, 10, 8);
+    hand.translate(0, -0.385, 0.015);
     this.armGeo = mergeGeometriesSimple([sleeve, hand]);
 
-    // 5) Articulated leg + sneaker pivoted at hip origin (0, 0, 0) extending downward -Y
-    const legCol = new THREE.CapsuleGeometry(0.062, 0.5, 5, 10);
+    // 6) Articulated leg + sneaker pivoted at hip origin (0, 0, 0); top cap extends +0.038m inside pelvis
+    const legCol = new THREE.CapsuleGeometry(0.068, 0.58, 5, 10);
     legCol.translate(0, -0.32, 0);
-    const shoe = new RoundedBoxGeometry(0.12, 0.09, 0.21, 2, 0.03);
-    shoe.translate(0, -0.64, 0.045);
+    const shoe = new RoundedBoxGeometry(0.125, 0.095, 0.22, 2, 0.03);
+    shoe.translate(0, -0.692, 0.045);
     this.legGeo = mergeGeometriesSimple([legCol, shoe]);
 
-    // 6) Optional compact commuter backpack
+    // 7) Optional compact commuter backpack
     this.packGeo = new RoundedBoxGeometry(0.24, 0.34, 0.13, 2, 0.045);
-    this.packGeo.translate(0, 1.04, -0.15);
+    this.packGeo.translate(0, 1.02, -0.15);
 
     this.skinMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -136,6 +143,7 @@ export class PedestrianRenderer {
     this.headMesh = this.makeInstanced(this.headGeo, this.skinMat);
     this.hairMesh = this.makeInstanced(this.hairGeo, this.hairMat);
     this.torsoMesh = this.makeInstanced(this.torsoGeo, this.torsoMat);
+    this.pelvisMesh = this.makeInstanced(this.pelvisGeo, this.pantsMat);
     this.leftArmMesh = this.makeInstanced(this.armGeo, this.torsoMat);
     this.rightArmMesh = this.makeInstanced(this.armGeo, this.torsoMat);
     this.leftLegMesh = this.makeInstanced(this.legGeo, this.pantsMat);
@@ -146,6 +154,7 @@ export class PedestrianRenderer {
       this.headMesh,
       this.hairMesh,
       this.torsoMesh,
+      this.pelvisMesh,
       this.leftArmMesh,
       this.rightArmMesh,
       this.leftLegMesh,
@@ -187,17 +196,21 @@ export class PedestrianRenderer {
 
       const heightScale = 0.92 + ((p.shirtColorIndex * 7 + p.skinColorIndex * 3) % 10) * 0.015;
       const stride = Math.sin(p.walkPhase);
-      const bob = Math.abs(stride) * 0.045 * heightScale;
-      const torsoPitch = 0.06;
+      const bob = Math.abs(stride) * 0.035 * heightScale;
+      const torsoPitch = 0.04;
       const torsoYaw = angle + stride * 0.05;
 
-      const sinA = Math.sin(angle);
-      const cosA = Math.cos(angle);
-      // Right vector (+X in local frame) rotated by Y angle
-      const rx = cosA;
-      const rz = -sinA;
+      // Exact rotated basis of torso (YXZ order: rotY = torsoYaw, rotX = torsoPitch)
+      const sinT = Math.sin(torsoYaw);
+      const cosT = Math.cos(torsoYaw);
+      const rx = cosT;
+      const rz = -sinT;
+      const fx = sinT;
+      const fz = cosT;
+      const sinP = Math.sin(torsoPitch);
+      const cosP = Math.cos(torsoPitch);
 
-      // Upper body & head
+      // Upper body, head & pelvis hip bridge
       dummy.position.set(x, y + bob, z);
       dummy.rotation.set(torsoPitch, torsoYaw, 0);
       dummy.scale.setScalar(heightScale);
@@ -205,37 +218,58 @@ export class PedestrianRenderer {
       this.headMesh.setMatrixAt(count, dummy.matrix);
       this.hairMesh.setMatrixAt(count, dummy.matrix);
       this.torsoMesh.setMatrixAt(count, dummy.matrix);
+      this.pelvisMesh.setMatrixAt(count, dummy.matrix);
 
-      // Shoulders at y=1.22, lateral x=+-0.22
-      const shoulderY = y + bob + 1.22 * heightScale;
-      const shoulderOff = 0.22 * heightScale;
-      const armSwing = stride * 0.56;
+      // Shoulders at torso local (0, 1.20, 0), lateral +-0.205
+      const shoulderLocalY = 1.20 * heightScale;
+      const shoulderY = y + bob + shoulderLocalY * cosP;
+      const shoulderFwd = shoulderLocalY * sinP;
+      const shoulderOff = 0.205 * heightScale;
+      const armSwing = stride * 0.52;
 
-      limb.position.set(x - rx * shoulderOff, shoulderY, z - rz * shoulderOff);
-      limb.rotation.set(-armSwing, angle, 0.05);
+      limb.position.set(
+        x + fx * shoulderFwd - rx * shoulderOff,
+        shoulderY,
+        z + fz * shoulderFwd - rz * shoulderOff,
+      );
+      limb.rotation.set(-armSwing, torsoYaw, 0.04);
       limb.scale.setScalar(heightScale);
       limb.updateMatrix();
       this.leftArmMesh.setMatrixAt(count, limb.matrix);
 
-      limb.position.set(x + rx * shoulderOff, shoulderY, z + rz * shoulderOff);
-      limb.rotation.set(armSwing, angle, -0.05);
+      limb.position.set(
+        x + fx * shoulderFwd + rx * shoulderOff,
+        shoulderY,
+        z + fz * shoulderFwd + rz * shoulderOff,
+      );
+      limb.rotation.set(armSwing, torsoYaw, -0.04);
       limb.scale.setScalar(heightScale);
       limb.updateMatrix();
       this.rightArmMesh.setMatrixAt(count, limb.matrix);
 
-      // Hips at y=0.69, lateral x=+-0.095
-      const hipY = y + bob + 0.69 * heightScale;
+      // Hips at torso/pelvis local (0, 0.74, 0), lateral +-0.095
+      const hipLocalY = 0.74 * heightScale;
+      const hipY = y + bob + hipLocalY * cosP;
+      const hipFwd = hipLocalY * sinP;
       const hipOff = 0.095 * heightScale;
-      const legSwing = stride * 0.66;
+      const legSwing = stride * 0.62;
 
-      limb.position.set(x - rx * hipOff, hipY, z - rz * hipOff);
-      limb.rotation.set(legSwing, angle, 0);
+      limb.position.set(
+        x + fx * hipFwd - rx * hipOff,
+        hipY,
+        z + fz * hipFwd - rz * hipOff,
+      );
+      limb.rotation.set(legSwing, torsoYaw, 0);
       limb.scale.setScalar(heightScale);
       limb.updateMatrix();
       this.leftLegMesh.setMatrixAt(count, limb.matrix);
 
-      limb.position.set(x + rx * hipOff, hipY, z + rz * hipOff);
-      limb.rotation.set(-legSwing, angle, 0);
+      limb.position.set(
+        x + fx * hipFwd + rx * hipOff,
+        hipY,
+        z + fz * hipFwd + rz * hipOff,
+      );
+      limb.rotation.set(-legSwing, torsoYaw, 0);
       limb.scale.setScalar(heightScale);
       limb.updateMatrix();
       this.rightLegMesh.setMatrixAt(count, limb.matrix);
@@ -255,6 +289,7 @@ export class PedestrianRenderer {
 
       const pantsCol = PANTS_COLORS[(p.shirtColorIndex * 3 + p.skinColorIndex) % PANTS_COLORS.length];
       col.setHex(pantsCol);
+      this.pelvisMesh.setColorAt(count, col);
       this.leftLegMesh.setColorAt(count, col);
       this.rightLegMesh.setColorAt(count, col);
 
@@ -272,6 +307,7 @@ export class PedestrianRenderer {
     this.headMesh.count = count;
     this.hairMesh.count = count;
     this.torsoMesh.count = count;
+    this.pelvisMesh.count = count;
     this.leftArmMesh.count = count;
     this.rightArmMesh.count = count;
     this.leftLegMesh.count = count;
@@ -282,6 +318,7 @@ export class PedestrianRenderer {
       this.headMesh.instanceMatrix.needsUpdate = true;
       this.hairMesh.instanceMatrix.needsUpdate = true;
       this.torsoMesh.instanceMatrix.needsUpdate = true;
+      this.pelvisMesh.instanceMatrix.needsUpdate = true;
       this.leftArmMesh.instanceMatrix.needsUpdate = true;
       this.rightArmMesh.instanceMatrix.needsUpdate = true;
       this.leftLegMesh.instanceMatrix.needsUpdate = true;
@@ -289,6 +326,7 @@ export class PedestrianRenderer {
       if (this.headMesh.instanceColor) this.headMesh.instanceColor.needsUpdate = true;
       if (this.hairMesh.instanceColor) this.hairMesh.instanceColor.needsUpdate = true;
       if (this.torsoMesh.instanceColor) this.torsoMesh.instanceColor.needsUpdate = true;
+      if (this.pelvisMesh.instanceColor) this.pelvisMesh.instanceColor.needsUpdate = true;
       if (this.leftArmMesh.instanceColor) this.leftArmMesh.instanceColor.needsUpdate = true;
       if (this.rightArmMesh.instanceColor) this.rightArmMesh.instanceColor.needsUpdate = true;
       if (this.leftLegMesh.instanceColor) this.leftLegMesh.instanceColor.needsUpdate = true;
@@ -304,6 +342,7 @@ export class PedestrianRenderer {
     this.headGeo.dispose();
     this.hairGeo.dispose();
     this.torsoGeo.dispose();
+    this.pelvisGeo.dispose();
     this.armGeo.dispose();
     this.legGeo.dispose();
     this.packGeo.dispose();
@@ -315,6 +354,7 @@ export class PedestrianRenderer {
     this.headMesh.dispose();
     this.hairMesh.dispose();
     this.torsoMesh.dispose();
+    this.pelvisMesh.dispose();
     this.leftArmMesh.dispose();
     this.rightArmMesh.dispose();
     this.leftLegMesh.dispose();

@@ -1,18 +1,30 @@
+import {
+  EmergencySystem,
+  type DisasterKind,
+  type EmergencySnapshot,
+  type IncidentKind,
+} from './EmergencySystem';
 import { SimClock, type SimClockSnapshot, type SimSpeed } from './SimClock';
 import {
   TerrainData,
+  inferBiomeFromPreset,
   type MapSizeOption,
+  type TerrainBiome,
   type TerrainPreset,
   type TerraformMode,
 } from './TerrainData';
+import { SurfaceWaterSystem } from './SurfaceWaterSystem';
 import { WeatherSystem, type WeatherMode, type WeatherSnapshot } from './WeatherSystem';
 import { CityAIAgent, type AIAgentSnapshot, type AIConfig } from './ai/CityAIAgent';
 import { evalQuadBezier } from './road/BezierMath';
 import {
   TUNNEL_PORTAL_APPROACH,
   getGroundRoadDeckY,
+  getSegmentSampleY,
+  isTunnelRoadType,
 } from './road/RoadElevation';
 import { RoadGraph } from './road/RoadGraph';
+import type { RoadRouteSegmentSpec } from './road/RoadRoutePlanner';
 import {
   ROAD_SPECS,
   type RoadNode,
@@ -64,6 +76,8 @@ export interface SerializedWorldV1 {
   savedAt: string;
   cityName: string;
   terrainType?: TerrainPreset;
+  terrainBiome?: TerrainBiome;
+  isRealWorld?: boolean;
   mapSize?: number;
   terrainSeed?: number;
   terrainDelta?: number[];
@@ -81,11 +95,8 @@ export type ActiveTool =
   | 'select'
   | 'road_2lane'
   | 'road_4lane'
-  | 'road_elevated'
-  | 'road_ramp'
-  | 'road_bridge'
   | 'road_tunnel'
-  | 'metro_track'
+  | 'road_mountain_tunnel'
   | 'zone_r'
   | 'zone_c'
   | 'zone_i'
@@ -96,9 +107,10 @@ export type ActiveTool =
   | 'service_power_nuclear'
   | 'service_water'
   | 'service_water_treatment'
+  | 'service_desalination_plant'
+  | 'service_water_well'
   | 'service_incinerator'
   | 'service_bus_stop'
-  | 'service_metro_station'
   | 'service_ferry_pier'
   | 'service_cable_car_station'
   | 'service_helipad'
@@ -129,9 +141,16 @@ export interface RCIDemand {
   industrial: number; // -1..1
 }
 
+export interface SegmentFloodInfo {
+  depth: number;
+  reason: 'rain' | 'tide' | 'tunnel_flood';
+}
+
 export interface WorldSnapshot {
   cityName: string;
   terrainType: TerrainPreset;
+  terrainBiome: TerrainBiome;
+  isRealWorld: boolean;
   mapSize: number;
   terrainSeed: number;
   treasury: number;
@@ -139,9 +158,12 @@ export interface WorldSnapshot {
   population: number;
   happiness: number; // 0..100
   roadCount: number;
+  floodedRoadCount: number;
+  floodedTunnelCount: number;
   buildingCount: number;
   serviceCount: number;
   vehicleCount: number;
+  roadPassengerCount: number;
   pedestrianCount: number;
   boatCount: number;
   boatPassengerCount: number;
@@ -154,6 +176,7 @@ export interface WorldSnapshot {
   budget: BudgetSummary;
   clock: SimClockSnapshot;
   weather: WeatherSnapshot;
+  emergency: EmergencySnapshot;
   ai: AIAgentSnapshot;
   cheat: CheatState;
 }
@@ -170,6 +193,7 @@ const TERRAFORM_COST = 20;
 export class WorldState {
   public readonly clock = new SimClock();
   public readonly weather = new WeatherSystem();
+  public readonly surfaceWater = new SurfaceWaterSystem();
   public terrain: TerrainData = new TerrainData(320, 42, 'valley');
   public readonly roads = new RoadGraph();
   public readonly zones = new ZoneSystem();
@@ -180,7 +204,10 @@ export class WorldState {
   public readonly cableCars = new CableCarSystem();
   public readonly services = new ServiceSystem();
   public readonly economy = new EconomySystem();
+  public readonly emergency = new EmergencySystem();
   public readonly ai = new CityAIAgent();
+  public readonly floodedSegments = new Map<string, SegmentFloodInfo>();
+  public floodedBuildingCount = 0;
 
   public cheat: CheatState = {
     enabled: false,
@@ -191,7 +218,7 @@ export class WorldState {
   };
 
   public cityName = '晨曦河谷';
-  public treasury = 50000;
+  public treasury = 100000;
   public weeklyIncome = 0;
   public population = 0;
   public happiness = 76;
@@ -289,6 +316,8 @@ export class WorldState {
       savedAt: new Date().toISOString(),
       cityName: this.cityName,
       terrainType: this.terrain.preset,
+      terrainBiome: this.terrain.biome,
+      isRealWorld: this.terrain.isRealWorld,
       mapSize: this.terrain.size,
       terrainSeed: this.terrain.seed,
       terrainDelta: this.terrain.exportHeightDeltas(),
@@ -324,6 +353,8 @@ export class WorldState {
       this.terrain = new TerrainData(mapSize, seed, preset);
     }
     this.terrain.importHeightDeltas(data.terrainDelta);
+    this.terrain.biome = data.terrainBiome ?? inferBiomeFromPreset(preset);
+    this.terrain.isRealWorld = Boolean(data.isRealWorld);
 
     this.cityName = data.cityName || '晨曦河谷';
     this.treasury = Math.max(0, Math.round(data.treasury));
@@ -364,6 +395,10 @@ export class WorldState {
     this.cableCars.clear();
     this.cableCars.syncWithServices(this.services, this.terrain);
     this.weather.reset();
+    this.surfaceWater.reset(this.terrain);
+    this.emergency.reset();
+    this.floodedSegments.clear();
+    this.floodedBuildingCount = 0;
     this.spawnedBuildingQueue = [];
     this.natureClearQueue = [];
     this.refreshTotalsAndEconomy();
@@ -388,6 +423,10 @@ export class WorldState {
     this.airTraffic.clear();
     this.cableCars.clear();
     this.weather.reset();
+    this.surfaceWater.reset(this.terrain);
+    this.emergency.reset();
+    this.floodedSegments.clear();
+    this.floodedBuildingCount = 0;
     this.ai.setConfig({ enabled: false });
     this.ai.clear();
     this.cheat = {
@@ -407,6 +446,7 @@ export class WorldState {
     config: RealCityImportConfig,
   ): RealCityImportSummary {
     const summary = applyRealCityToWorld(this, data, config);
+    this.surfaceWater.reset(this.terrain);
     this.refreshTotalsAndEconomy();
     return {
       ...summary,
@@ -419,7 +459,7 @@ export class WorldState {
       cityName: '晨曦河谷',
       terrainType: 'valley',
       mapSize: 320,
-      startingTreasury: 50000,
+      startingTreasury: 100000,
       seed: 42,
     });
   }
@@ -490,8 +530,8 @@ export class WorldState {
         if (this.terrain.gradeRoadCorridor(samples, ROAD_SPECS[seg.type].totalWidth * 0.5)) {
           anyChanged = true;
         }
-      } else if (seg.type === 'road_tunnel') {
-        // Keep exterior tunnel approach aprons flush with surface roads without excavating terrain holes
+      } else if (isTunnelRoadType(seg.type)) {
+        // Keep exterior tunnel approach aprons flush with surface roads without excavating mountain interiors
         const curve = this.roads.getSegmentCurve(seg);
         const approachFrac = Math.min(0.22, TUNNEL_PORTAL_APPROACH / Math.max(1, seg.length));
         const startSamples: Array<{ x: number; z: number; deckY: number }> = [];
@@ -530,6 +570,7 @@ export class WorldState {
     control: Vec2,
     end: Vec2,
     type: RoadType,
+    bridgeHeightOffset = 0,
   ): { ok: boolean; cost: number; reason?: string; points: Vec2[] } {
     const unlimited = this.isUnlimitedMoney();
     const available = unlimited ? 999_999_999 : this.treasury;
@@ -538,7 +579,7 @@ export class WorldState {
       return { ok: false, cost: check.cost, reason: check.reason, points: [] };
     }
 
-    const added = this.roads.addRoad(start, control, end, type, this.terrain);
+    const added = this.roads.addRoad(start, control, end, type, this.terrain, bridgeHeightOffset);
     if (!added) {
       return { ok: false, cost: 0, reason: '無法建立重複或無效路段', points: [] };
     }
@@ -555,7 +596,7 @@ export class WorldState {
     this.refreshTotalsAndEconomy();
 
     const points: Vec2[] = [];
-    if (type === 'road_tunnel') {
+    if (isTunnelRoadType(type)) {
       points.push(start, end);
     } else {
       const sampleCount = Math.max(8, Math.ceil(added.totalLength / 2));
@@ -565,6 +606,153 @@ export class WorldState {
     }
 
     return { ok: true, cost: actualCost, points };
+  }
+
+  public buildRoadRoute(
+    segments: RoadRouteSegmentSpec[],
+  ): { ok: boolean; cost: number; reason?: string; points: Vec2[] } {
+    if (segments.length === 0) {
+      return { ok: false, cost: 0, reason: '無效路線', points: [] };
+    }
+    const unlimited = this.isUnlimitedMoney();
+    const estimatedTotal = segments.reduce((sum, s) => sum + s.cost, 0);
+    if (!unlimited && this.treasury < estimatedTotal) {
+      return { ok: false, cost: estimatedTotal, reason: '資金不足', points: [] };
+    }
+
+    let totalCost = 0;
+    const allPoints: Vec2[] = [];
+    for (const seg of segments) {
+      const res = this.buildRoad(
+        seg.start,
+        seg.control,
+        seg.end,
+        seg.roadType,
+        seg.bridgeHeightOffset ?? 0,
+      );
+      if (!res.ok) {
+        return {
+          ok: allPoints.length > 0,
+          cost: totalCost,
+          reason: res.reason ?? '部分路段無法建造',
+          points: allPoints,
+        };
+      }
+      totalCost += res.cost;
+      allPoints.push(...res.points);
+    }
+
+    return { ok: true, cost: totalCost, points: allPoints };
+  }
+
+  public setBridgeHeight(segmentId: string, heightOffset: number): boolean {
+    if (!this.roads.setSegmentBridgeHeight(segmentId, heightOffset)) {
+      return false;
+    }
+    this.traffic.syncWithRoads(this.roads, this.terrain);
+    this.pedestrians.syncWithRoads(this.roads);
+    this.refreshTotalsAndEconomy();
+    return true;
+  }
+
+  public triggerIncident(kind: IncidentKind): void {
+    this.emergency.triggerIncident(kind, this);
+    this.refreshTotalsAndEconomy();
+  }
+
+  public triggerDisaster(kind: DisasterKind): void {
+    this.emergency.triggerDisaster(kind, this);
+    this.recomputeFloodStatus();
+    this.refreshTotalsAndEconomy();
+  }
+
+  public setAutoEventsEnabled(enabled: boolean): void {
+    this.emergency.autoEventsEnabled = enabled;
+  }
+
+  public deployEmergencyDrainage(): { ok: boolean; cost: number; cleared: number } {
+    const drainCost = this.isUnlimitedMoney() ? 0 : 220;
+    if (!this.isUnlimitedMoney() && this.treasury < drainCost) {
+      return { ok: false, cost: drainCost, cleared: 0 };
+    }
+    const prevFlooded = this.floodedSegments.size;
+    const drained = this.surfaceWater.emergencyPumpDrain();
+    this.recomputeFloodStatus();
+    const cleared = Math.max(0, prevFlooded - this.floodedSegments.size);
+    if (!drained && cleared === 0) {
+      return { ok: false, cost: 0, cleared: 0 };
+    }
+    this.treasury = Math.max(0, this.treasury - drainCost);
+    this.refreshTotalsAndEconomy();
+    return { ok: true, cost: drainCost, cleared };
+  }
+
+  public recomputeFloodStatus(): void {
+    this.floodedSegments.clear();
+    let floodedBuildings = 0;
+    const liveSeaY = this.terrain.waterLevel + this.weather.tideOffset;
+
+    for (const seg of this.roads.segments.values()) {
+      const curve = this.roads.getSegmentCurve(seg);
+      if (seg.type === 'road_tunnel') {
+        const tunnelDepth = this.surfaceWater.getTunnelDepth(seg.id);
+        const y0 = getGroundRoadDeckY(curve.p0.x, curve.p0.z, this.terrain);
+        const y2 = getGroundRoadDeckY(curve.p2.x, curve.p2.z, this.terrain);
+        if (liveSeaY >= y0 - 0.08 || liveSeaY >= y2 - 0.08) {
+          this.floodedSegments.set(seg.id, {
+            depth: Math.max(0.35, liveSeaY - Math.min(y0, y2) + 0.15, tunnelDepth),
+            reason: 'tide',
+          });
+        } else if (tunnelDepth >= 0.28) {
+          this.floodedSegments.set(seg.id, { depth: tunnelDepth, reason: 'tunnel_flood' });
+        }
+        continue;
+      }
+
+      if (seg.type === 'road_mountain_tunnel') {
+        const y0 = getGroundRoadDeckY(curve.p0.x, curve.p0.z, this.terrain);
+        const y2 = getGroundRoadDeckY(curve.p2.x, curve.p2.z, this.terrain);
+        const d0 = this.surfaceWater.getDepthAt(curve.p0.x, curve.p0.z, this.terrain);
+        const d2 = this.surfaceWater.getDepthAt(curve.p2.x, curve.p2.z, this.terrain);
+        if (liveSeaY >= y0 - 0.08 || liveSeaY >= y2 - 0.08) {
+          this.floodedSegments.set(seg.id, { depth: 0.4, reason: 'tide' });
+        } else if (Math.max(d0, d2) >= 0.35) {
+          this.floodedSegments.set(seg.id, { depth: Math.max(d0, d2), reason: 'rain' });
+        }
+        continue;
+      }
+
+      let maxRain = 0;
+      let maxTide = 0;
+      for (let i = 1; i <= 5; i++) {
+        const t = i / 6;
+        const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, t);
+        const deckY = getSegmentSampleY(seg, t, pt, this.roads, this.terrain);
+        const groundH = this.terrain.getHeightAt(pt.x, pt.z);
+        if (liveSeaY >= deckY - 0.08) {
+          maxTide = Math.max(maxTide, liveSeaY - deckY + 0.12);
+        } else if (deckY - groundH <= 0.85) {
+          const sw = this.surfaceWater.getDepthAt(pt.x, pt.z, this.terrain);
+          if (sw >= 0.32 || groundH + sw - deckY >= 0.24) {
+            maxRain = Math.max(maxRain, sw);
+          }
+        }
+      }
+
+      if (maxTide > 0) {
+        this.floodedSegments.set(seg.id, { depth: maxTide, reason: 'tide' });
+      } else if (maxRain > 0) {
+        this.floodedSegments.set(seg.id, { depth: maxRain, reason: 'rain' });
+      }
+    }
+
+    for (const b of this.zones.buildings.values()) {
+      const sw = this.surfaceWater.getDepthAt(b.x, b.z, this.terrain);
+      if (sw >= 0.26 || liveSeaY >= b.y - 0.05) {
+        floodedBuildings += 1;
+      }
+    }
+    this.floodedBuildingCount = floodedBuildings;
   }
 
   public upgradeRoad(
@@ -741,11 +929,18 @@ export class WorldState {
       };
     }
 
+    this.recomputeFloodStatus();
+    const floodPenalty = Math.min(
+      22,
+      this.floodedSegments.size * 3.5 + this.floodedBuildingCount * 1.5,
+    );
+    const emergencyPenalty = this.emergency.getHappinessPenalty();
     const budget = this.economy.computeBudget(this.roads, this.zones, this.services);
     this.weeklyIncome = budget.netIncome;
     this.happiness = this.services.computeHappiness(
       this.economy.taxRates,
       this.traffic.getAverageCongestion(),
+      floodPenalty + emergencyPenalty,
     );
   }
 
@@ -762,12 +957,56 @@ export class WorldState {
         this.services.recomputeCoverage(this.roads, this.terrain, this.zones, { infiniteUtilities });
       }
 
-      this.traffic.tick(dt, tick, this.roads, this.zones, this.services, this.terrain);
-      this.pedestrians.tick(dt, tick, this.roads, this.zones, this.services, this.terrain);
-      this.boats.tick(dt, tick, this.terrain, this.services, this.population, this.roads);
+      this.weather.tick(dt);
+      if (tick % 2 === 0) {
+        this.surfaceWater.tick(
+          dt * 2,
+          this.weather.rainIntensity,
+          this.weather.heatHaze,
+          this.terrain,
+          this.weather.tideOffset,
+        );
+        this.surfaceWater.tickTunnels(
+          dt * 2,
+          this.weather.rainIntensity,
+          this.weather.heatHaze,
+          this.roads,
+          this.terrain,
+          this.weather.tideOffset,
+        );
+        this.recomputeFloodStatus();
+      }
+      this.emergency.tick(dt, this);
+      this.traffic.tick(
+        dt,
+        tick,
+        this.roads,
+        this.zones,
+        this.services,
+        this.terrain,
+        this.floodedSegments,
+        this.emergency.getAccidentSegmentIds(),
+      );
+      this.pedestrians.tick(
+        dt,
+        tick,
+        this.roads,
+        this.zones,
+        this.services,
+        this.terrain,
+        this.floodedSegments,
+      );
+      this.boats.tick(
+        dt,
+        tick,
+        this.terrain,
+        this.services,
+        this.population,
+        this.roads,
+        this.weather.tideOffset,
+      );
       this.airTraffic.tick(dt, tick, this.terrain, this.services, this.zones, this.population);
       this.cableCars.tick(dt, this.services, this.terrain, this.population);
-      this.weather.tick(dt);
       this.ai.tick(this, tick);
       this.refreshTotalsAndEconomy();
 
@@ -779,9 +1018,16 @@ export class WorldState {
   }
 
   public getSnapshot(): WorldSnapshot {
+    let floodedTunnelCount = 0;
+    for (const segId of this.floodedSegments.keys()) {
+      const seg = this.roads.segments.get(segId);
+      if (seg && isTunnelRoadType(seg.type)) floodedTunnelCount += 1;
+    }
     return {
       cityName: this.cityName,
       terrainType: this.terrain.preset,
+      terrainBiome: this.terrain.biome,
+      isRealWorld: this.terrain.isRealWorld,
       mapSize: this.terrain.size,
       terrainSeed: this.terrain.seed,
       treasury: this.treasury,
@@ -789,9 +1035,12 @@ export class WorldState {
       population: this.population,
       happiness: this.happiness,
       roadCount: this.roads.segments.size,
+      floodedRoadCount: this.floodedSegments.size,
+      floodedTunnelCount,
       buildingCount: this.zones.buildings.size,
       serviceCount: this.services.buildings.size,
       vehicleCount: this.traffic.vehicles.size,
+      roadPassengerCount: this.traffic.getActivePassengers(),
       pedestrianCount: this.pedestrians.pedestrians.size,
       boatCount: this.boats.boats.size,
       boatPassengerCount: this.boats.getActivePassengers(),
@@ -804,6 +1053,7 @@ export class WorldState {
       budget: this.economy.computeBudget(this.roads, this.zones, this.services),
       clock: this.clock.getSnapshot(),
       weather: this.weather.getSnapshot(),
+      emergency: this.emergency.getSnapshot(),
       ai: this.ai.getSnapshot(),
       cheat: { ...this.cheat },
     };

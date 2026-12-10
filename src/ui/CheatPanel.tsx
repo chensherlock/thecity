@@ -72,7 +72,7 @@ export function CheatPanel() {
   ];
 
   return (
-    <aside className="pointer-events-auto fixed left-3.5 top-20 z-20 w-76 rounded-2xl border border-fuchsia-300/60 bg-stone-900/90 p-3.5 text-stone-100 shadow-2xl backdrop-blur-md">
+    <aside className="pointer-events-auto absolute left-3 top-0 z-20 w-76 max-h-[calc(100%-6.5rem)] overflow-y-auto rounded-2xl border border-fuchsia-300/60 bg-stone-900/90 p-3.5 text-stone-100 shadow-2xl backdrop-blur-md">
       <div className="mb-3 flex items-center justify-between border-b border-stone-700/70 pb-2">
         <div className="flex items-center gap-2">
           <div

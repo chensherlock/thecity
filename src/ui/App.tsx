@@ -62,11 +62,17 @@ export function App() {
       <div ref={viewportRef} className={`h-full w-full ${cursorClass}`} />
       {!startMenuOpen && (
         <>
-          <TopBar />
-          <BudgetPanel />
-          <AIAgentPanel />
-          <CheatPanel />
-          <InspectorPanel />
+          <div className="pointer-events-none fixed inset-0 z-20 flex flex-col">
+            <TopBar />
+            <div className="pointer-events-none relative min-h-0 flex-1">
+              <BudgetPanel />
+              <CheatPanel />
+              <div className="pointer-events-none absolute right-3 top-0 z-20 flex max-h-[calc(100%-6.5rem)] flex-col items-end gap-2">
+                <AIAgentPanel />
+                <InspectorPanel />
+              </div>
+            </div>
+          </div>
           <ToolDock />
         </>
       )}

@@ -6,8 +6,18 @@ import {
   type TerraformMode,
 } from '../sim/TerrainData';
 import type { WorldState, ActiveTool } from '../sim/WorldState';
-import { getPreviewDeckY, getPreviewPointY, isGroundRoadType } from '../sim/road/RoadElevation';
+import {
+  getPreviewDeckY,
+  getPreviewPointY,
+  getSegmentBridgeClearance,
+  isGroundRoadType,
+  isTunnelRoadType,
+} from '../sim/road/RoadElevation';
 import { ROAD_SPECS, type RoadDrawMode, type RoadType, type Vec2 } from '../sim/road/RoadTypes';
+import {
+  planRoadRouteSuggestions,
+  type RoadRouteSuggestion,
+} from '../sim/road/RoadRoutePlanner';
 import { SERVICE_SPECS, type ServiceType } from '../sim/services/ServiceTypes';
 import {
   ZONE_BRUSH_RADII,
@@ -37,9 +47,15 @@ export type SelectionTarget =
   | { kind: 'cable_car'; id: string }
   | { kind: 'building'; id: string }
   | { kind: 'service'; id: string }
+  | { kind: 'road'; id: string }
   | null;
 
-type RoadDraftStep = 'idle' | 'placing_end' | 'placing_control' | 'placing_curve_end';
+type RoadDraftStep =
+  | 'idle'
+  | 'placing_end'
+  | 'placing_control'
+  | 'placing_curve_end'
+  | 'choosing_suggestion';
 
 const ZONE_LABELS: Record<ActiveZoneType, string> = {
   residential: '住宅區',
@@ -56,6 +72,7 @@ export class ToolController {
 
   private activeTool: ActiveTool = 'select';
   private roadDrawMode: RoadDrawMode = 'straight';
+  private bridgeHeightOffset = 0;
   private zoneBrushMode: ZoneBrushMode = 'paint';
   private zoneBrushSize: ZoneBrushSize = 'md';
   private terraformBrushSize: TerraformBrushSize = 'md';
@@ -71,6 +88,15 @@ export class ToolController {
   private startSnapSegId: string | undefined = undefined;
   private controlPoint: Vec2 | null = null;
   private hoverPoint: Vec2 | null = null;
+
+  private readonly suggestionGroup = new THREE.Group();
+  private readonly suggestionMaterials: THREE.MeshBasicMaterial[] = [];
+  private readonly suggestionMeshesByOpt = new Map<string, THREE.Mesh[]>();
+  private roadSuggestions: RoadRouteSuggestion[] = [];
+  private highlightedSuggestionId: string | null = null;
+  private suggestionErrorReason = '';
+  private lastSuggestionQueryPt: Vec2 | null = null;
+  private lastSuggestionQueryTime = 0;
 
   private leftDownPos: { x: number; y: number } | null = null;
   private rightDownPos: { x: number; y: number } | null = null;
@@ -237,6 +263,7 @@ export class ToolController {
     this.serviceCoverageRing = new THREE.Mesh(svcRingGeo, this.serviceCoverageMat);
     this.serviceCoverageRing.visible = false;
     this.group.add(this.serviceCoverageRing);
+    this.group.add(this.suggestionGroup);
 
     this.bindEvents();
   }
@@ -274,6 +301,7 @@ export class ToolController {
     this.serviceGhostMat.dispose();
     this.serviceCoverageRing.geometry.dispose();
     this.serviceCoverageMat.dispose();
+    this.clearRoadSuggestions();
   }
 
   public setActiveTool(tool: ActiveTool): void {
@@ -330,6 +358,191 @@ export class ToolController {
     return this.roadDrawMode;
   }
 
+  public setBridgeHeightOffset(offset: number): void {
+    const clamped = Math.max(0, Math.min(10, Math.round(offset)));
+    if (this.bridgeHeightOffset === clamped) return;
+    this.bridgeHeightOffset = clamped;
+    this.onModeChanged();
+    if (this.hoverPoint) this.updateHoverPreview(this.hoverPoint);
+  }
+
+  public getBridgeHeightOffset(): number {
+    return this.bridgeHeightOffset;
+  }
+
+  public getRoadSuggestions(): {
+    suggestions: RoadRouteSuggestion[];
+    highlightedId: string | null;
+    choosing: boolean;
+    reason: string;
+  } {
+    return {
+      suggestions: this.roadSuggestions,
+      highlightedId: this.highlightedSuggestionId,
+      choosing: this.draftStep === 'choosing_suggestion',
+      reason: this.suggestionErrorReason,
+    };
+  }
+
+  public setHighlightedSuggestion(id: string | null): void {
+    if (this.highlightedSuggestionId === id) return;
+    this.highlightedSuggestionId = id;
+    this.updateSuggestionHighlightMaterials();
+    this.onModeChanged();
+  }
+
+  public applyRoadSuggestion(id: string): boolean {
+    const sug = this.roadSuggestions.find((s) => s.id === id);
+    if (!sug) return false;
+    const res = this.world.buildRoadRoute(sug.segments);
+    if (!res.ok) {
+      this.onPlaySound?.('error');
+      this.onStatusChanged({
+        hint: res.reason ?? '無法建造建議路線',
+        valid: false,
+        error: res.reason,
+      });
+      return false;
+    }
+
+    const firstType = sug.segments[0].roadType;
+    this.onPlaySound?.(
+      firstType === 'road_bridge' || firstType === 'road_elevated' || isTunnelRoadType(firstType)
+        ? 'bridge_build'
+        : 'road_build',
+    );
+    this.terrainRenderer.clearNatureAlongPoints(
+      res.points,
+      ROAD_SPECS[firstType].totalWidth * 0.5 + 3.2,
+    );
+
+    const lastEnd = sug.segments[sug.segments.length - 1].end;
+    const snapEnd = this.world.roads.findSnapTarget(lastEnd, {
+      roadType: this.isRoadTool(this.activeTool) ? this.activeTool : firstType,
+    });
+    this.clearRoadSuggestions();
+    this.controlPoint = null;
+    this.controlMarker.visible = false;
+    this.guideLine.visible = false;
+    this.previewMesh.visible = false;
+    this.startPoint = { ...snapEnd.point };
+    this.startSnapNodeId = snapEnd.nodeId;
+    this.startSnapSegId = snapEnd.segmentId;
+    this.draftStep = this.roadDrawMode === 'straight' ? 'placing_end' : 'placing_control';
+    this.onWorldVisualsChanged();
+    if (this.hoverPoint) this.updateHoverPreview(this.hoverPoint);
+    this.onModeChanged();
+    return true;
+  }
+
+  public cancelRoadSuggestions(): void {
+    this.clearRoadSuggestions();
+    if (this.startPoint) {
+      this.draftStep = this.roadDrawMode === 'straight' ? 'placing_end' : 'placing_control';
+      this.controlPoint = null;
+      this.controlMarker.visible = false;
+      this.guideLine.visible = false;
+      if (this.hoverPoint) this.updateHoverPreview(this.hoverPoint);
+    } else {
+      this.draftStep = 'idle';
+    }
+    this.onPlaySound?.('ui_cancel');
+    this.onModeChanged();
+  }
+
+  private clearRoadSuggestionMeshes(): void {
+    while (this.suggestionGroup.children.length > 0) {
+      const child = this.suggestionGroup.children.pop()!;
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+      }
+      this.suggestionGroup.remove(child);
+    }
+    for (const mat of this.suggestionMaterials) {
+      mat.dispose();
+    }
+    this.suggestionMaterials.length = 0;
+    this.suggestionMeshesByOpt.clear();
+  }
+
+  private clearRoadSuggestions(): void {
+    this.clearRoadSuggestionMeshes();
+    this.roadSuggestions = [];
+    this.highlightedSuggestionId = null;
+    this.suggestionErrorReason = '';
+    this.lastSuggestionQueryPt = null;
+  }
+
+  private renderRoadSuggestions3D(): void {
+    this.clearRoadSuggestionMeshes();
+    if (this.roadSuggestions.length === 0) return;
+
+    const choosing = this.draftStep === 'choosing_suggestion';
+    for (const sug of this.roadSuggestions) {
+      const isHighlighted = sug.id === this.highlightedSuggestionId;
+      const opacity = isHighlighted ? 0.88 : choosing ? 0.52 : 0.34;
+      const liftY = isHighlighted ? 0.42 : 0.29;
+      const meshes: THREE.Mesh[] = [];
+      const mat = new THREE.MeshBasicMaterial({
+        color: sug.colorHex,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      this.suggestionMaterials.push(mat);
+
+      for (let i = 0; i < sug.segments.length; i++) {
+        const seg = sug.segments[i];
+        const sSnap =
+          i === 0
+            ? { nodeId: this.startSnapNodeId, segId: this.startSnapSegId }
+            : { nodeId: undefined, segId: undefined };
+        const startY = getPreviewPointY(
+          seg.start.x,
+          seg.start.z,
+          this.world.terrain,
+          seg.roadType,
+          sSnap.nodeId,
+          sSnap.segId,
+          this.world.roads,
+        );
+        const endY = getPreviewDeckY(seg.end.x, seg.end.z, this.world.terrain, seg.roadType);
+        const geo = buildRibbonPreviewGeometry(
+          seg.start,
+          seg.control,
+          seg.end,
+          ROAD_SPECS[seg.roadType].totalWidth,
+          this.world.terrain,
+          liftY,
+          seg.roadType,
+          startY,
+          endY,
+          seg.bridgeHeightOffset ?? 0,
+        );
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = isHighlighted ? 8 : 6;
+        this.suggestionGroup.add(mesh);
+        meshes.push(mesh);
+      }
+      this.suggestionMeshesByOpt.set(sug.id, meshes);
+    }
+  }
+
+  private updateSuggestionHighlightMaterials(): void {
+    const choosing = this.draftStep === 'choosing_suggestion';
+    for (const sug of this.roadSuggestions) {
+      const meshes = this.suggestionMeshesByOpt.get(sug.id);
+      if (!meshes || meshes.length === 0) continue;
+      const isHighlighted = sug.id === this.highlightedSuggestionId;
+      const mat = meshes[0].material as THREE.MeshBasicMaterial;
+      mat.opacity = isHighlighted ? 0.88 : choosing ? 0.52 : 0.34;
+      for (const m of meshes) {
+        m.renderOrder = isHighlighted ? 8 : 6;
+      }
+    }
+  }
+
   public setZoneBrushMode(mode: ZoneBrushMode): void {
     if (this.zoneBrushMode === mode) return;
     this.zoneBrushMode = mode;
@@ -363,15 +576,14 @@ export class ToolController {
     return this.terraformBrushSize;
   }
 
-  private isRoadTool(tool: ActiveTool): tool is RoadType {
+  private isRoadTool(
+    tool: ActiveTool,
+  ): tool is 'road_2lane' | 'road_4lane' | 'road_tunnel' | 'road_mountain_tunnel' {
     return (
       tool === 'road_2lane' ||
       tool === 'road_4lane' ||
-      tool === 'road_elevated' ||
-      tool === 'road_ramp' ||
-      tool === 'road_bridge' ||
       tool === 'road_tunnel' ||
-      tool === 'metro_track'
+      tool === 'road_mountain_tunnel'
     );
   }
 
@@ -407,12 +619,14 @@ export class ToolController {
         return 'water';
       case 'service_water_treatment':
         return 'water_treatment';
+      case 'service_desalination_plant':
+        return 'desalination_plant';
+      case 'service_water_well':
+        return 'water_well';
       case 'service_incinerator':
         return 'incinerator';
       case 'service_bus_stop':
         return 'bus_stop';
-      case 'service_metro_station':
-        return 'metro_station';
       case 'service_ferry_pier':
         return 'ferry_pier';
       case 'service_cable_car_station':
@@ -480,6 +694,7 @@ export class ToolController {
 
   private cancelDraft(): void {
     const hadDraft = this.draftStep !== 'idle';
+    const hadSuggestions = this.roadSuggestions.length > 0;
     this.draftStep = 'idle';
     this.startPoint = null;
     this.startSnapNodeId = undefined;
@@ -488,17 +703,21 @@ export class ToolController {
     this.previewMesh.visible = false;
     this.controlMarker.visible = false;
     this.guideLine.visible = false;
+    this.clearRoadSuggestions();
     if (hadDraft) {
       this.onPlaySound?.('ui_cancel');
+    }
+    if (hadSuggestions) {
+      this.onModeChanged();
     }
     if (this.isRoadTool(this.activeTool)) {
       this.onStatusChanged({
         hint:
-          this.activeTool === 'road_ramp'
-            ? '點擊平面道路或高架橋設定匝道起點（ESC 結束操作）'
+          this.activeTool === 'road_mountain_tunnel'
+            ? '點擊山麓或地面設定穿山隧道入口（貫穿山體 · ESC 結束）'
             : this.activeTool === 'road_tunnel'
               ? '點擊地面或既有道路設定地下隧道入口（可穿山越河 · ESC 結束）'
-              : '點擊地面或既有道路設定起點（ESC 結束操作）',
+              : '點擊地面或既有道路設定起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）',
       });
     }
   }
@@ -578,13 +797,11 @@ export class ToolController {
         this.guideLine.visible = false;
         this.controlMarker.visible = false;
         const defaultGroundHint =
-          this.activeTool === 'road_ramp'
-            ? '點擊平面道路或高架橋端點/路段作為匝道起點（ESC 結束）'
-            : this.activeTool === 'road_bridge'
-              ? '點擊岸邊地面設定景觀大橋起點（可跨大水域 · ESC 結束）'
-              : this.activeTool === 'road_tunnel'
-                ? '點擊地面或既有道路設定地下隧道入口（可穿山越河 · ESC 結束）'
-                : '點擊地面設定道路起點（ESC 結束）';
+          this.activeTool === 'road_mountain_tunnel'
+            ? '點擊山麓或地面設定穿山隧道入口（貫穿山體 · ESC 結束）'
+            : this.activeTool === 'road_tunnel'
+              ? '點擊地面或既有道路設定地下隧道入口（可穿山越河 · ESC 結束）'
+              : '點擊地面設定道路起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）';
         this.onStatusChanged({
           hint: inWater
             ? '起點不可位於水中'
@@ -924,25 +1141,58 @@ export class ToolController {
       roadType,
       startY,
       endY,
+      this.bridgeHeightOffset,
     );
     this.previewMat.color.setHex(check.valid ? PALETTE.previewValid : PALETTE.previewInvalid);
     this.previewMesh.visible = true;
 
+    if (check.valid) {
+      if (this.roadSuggestions.length > 0) {
+        this.clearRoadSuggestions();
+        this.onModeChanged();
+      }
+    } else {
+      const now = performance.now();
+      const movedFar =
+        !this.lastSuggestionQueryPt ||
+        Math.hypot(end.x - this.lastSuggestionQueryPt.x, end.z - this.lastSuggestionQueryPt.z) >= 3.0;
+      if (movedFar || now - this.lastSuggestionQueryTime > 95) {
+        this.lastSuggestionQueryPt = { ...end };
+        this.lastSuggestionQueryTime = now;
+        this.roadSuggestions = planRoadRouteSuggestions(
+          start,
+          end,
+          roadType,
+          this.world.roads,
+          this.world.terrain,
+          available,
+          this.bridgeHeightOffset,
+          check.reason,
+        );
+        this.suggestionErrorReason = check.reason ?? '無法建造';
+        this.renderRoadSuggestions3D();
+        this.onModeChanged();
+      }
+    }
+
     const kindBadge =
-      roadType === 'road_bridge'
-        ? ' · 景觀大橋'
+      roadType === 'road_mountain_tunnel'
+        ? ' · 穿山隧道'
         : roadType === 'road_tunnel'
           ? ' · 地下隧道'
-          : roadType === 'road_ramp'
-            ? ' · 高架匝道'
-            : check.isBridge
-              ? ' · 橋樑'
-              : '';
+          : check.isBridge
+            ? ` · 自動橋梁${this.bridgeHeightOffset > 0 ? ` (+${this.bridgeHeightOffset}m)` : ''}`
+            : '';
+
+    const invalidHint =
+      this.roadSuggestions.length > 0
+        ? `${check.reason ?? '無法直建'} · 有 ${this.roadSuggestions.length} 條建議路線（最低 $${Math.min(...this.roadSuggestions.map((s) => s.totalCost)).toLocaleString()}）· 點擊或按 1-${this.roadSuggestions.length} 選路`
+        : (check.reason ?? '無法建造');
 
     this.onStatusChanged({
       hint: check.valid
         ? `${Math.round(check.length)}m · $${check.cost.toLocaleString()}${kindBadge}`
-        : (check.reason ?? '無法建造'),
+        : invalidHint,
       valid: check.valid,
       length: Math.round(check.length),
       cost: check.cost,
@@ -953,7 +1203,7 @@ export class ToolController {
   }
 
   private commitRoad(start: Vec2, control: Vec2, end: Vec2, roadType: RoadType): boolean {
-    const res = this.world.buildRoad(start, control, end, roadType);
+    const res = this.world.buildRoad(start, control, end, roadType, this.bridgeHeightOffset);
     if (!res.ok) {
       this.onPlaySound?.('error');
       this.onStatusChanged({
@@ -965,7 +1215,7 @@ export class ToolController {
     }
 
     this.onPlaySound?.(
-      roadType === 'road_bridge' || roadType === 'road_elevated' || roadType === 'road_tunnel'
+      roadType === 'road_bridge' || roadType === 'road_elevated' || isTunnelRoadType(roadType)
         ? 'bridge_build'
         : 'road_build',
     );
@@ -976,7 +1226,7 @@ export class ToolController {
   }
 
   private readonly onPointerMove = (e: PointerEvent): void => {
-    if (this.activeTool === 'select') return;
+    if (this.activeTool === 'select' || this.draftStep === 'choosing_suggestion') return;
     const hit = this.raycastTerrain(e.clientX, e.clientY);
     if (!hit) return;
 
@@ -1131,16 +1381,24 @@ export class ToolController {
       return;
     }
 
+    if (this.draftStep === 'choosing_suggestion') {
+      this.cancelRoadSuggestions();
+      return;
+    }
+
     if (this.draftStep === 'placing_end' && this.startPoint) {
       const control = {
         x: (this.startPoint.x + pt.x) * 0.5,
         z: (this.startPoint.z + pt.z) * 0.5,
       };
       if (this.commitRoad(this.startPoint, control, pt, this.activeTool)) {
+        this.clearRoadSuggestions();
         this.startPoint = { ...pt };
         this.startSnapNodeId = snap.nodeId;
         this.startSnapSegId = snap.segmentId;
         this.updateHoverPreview(hit);
+      } else {
+        this.enterSuggestionChooser(this.startPoint, pt, this.activeTool);
       }
       return;
     }
@@ -1166,6 +1424,7 @@ export class ToolController {
 
     if (this.draftStep === 'placing_curve_end' && this.startPoint && this.controlPoint) {
       if (this.commitRoad(this.startPoint, this.controlPoint, pt, this.activeTool)) {
+        this.clearRoadSuggestions();
         this.startPoint = { ...pt };
         this.startSnapNodeId = snap.nodeId;
         this.startSnapSegId = snap.segmentId;
@@ -1174,9 +1433,40 @@ export class ToolController {
         this.guideLine.visible = false;
         this.draftStep = 'placing_control';
         this.updateHoverPreview(hit);
+      } else {
+        this.enterSuggestionChooser(this.startPoint, pt, this.activeTool);
       }
     }
   };
+
+  private enterSuggestionChooser(start: Vec2, end: Vec2, roadType: RoadType): void {
+    const available = this.world.isUnlimitedMoney() ? 999_999_999 : this.world.treasury;
+    const mid = { x: (start.x + end.x) * 0.5, z: (start.z + end.z) * 0.5 };
+    const check = this.world.roads.validateDraft(start, mid, end, roadType, this.world.terrain, available);
+    const suggestions = planRoadRouteSuggestions(
+      start,
+      end,
+      roadType,
+      this.world.roads,
+      this.world.terrain,
+      available,
+      this.bridgeHeightOffset,
+      check.reason,
+    );
+    if (suggestions.length === 0) return;
+    this.roadSuggestions = suggestions;
+    this.suggestionErrorReason = check.reason ?? '無法直建';
+    this.draftStep = 'choosing_suggestion';
+    this.highlightedSuggestionId = (suggestions.find((s) => s.affordable) ?? suggestions[0]).id;
+    this.renderRoadSuggestions3D();
+    this.onPlaySound?.('ui_click');
+    this.onStatusChanged({
+      hint: `已鎖定 ${suggestions.length} 條建議路線 · 點擊下方方案或按 1-${suggestions.length} 建造（右鍵/ESC 取消）`,
+      valid: false,
+      error: this.suggestionErrorReason,
+    });
+    this.onModeChanged();
+  }
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     if (e.button === 0) {
@@ -1242,7 +1532,21 @@ export class ToolController {
                     this.onPlaySound?.('select_entity');
                     this.onSelectionChanged({ kind: 'building', id: building.id });
                   } else {
-                    this.onSelectionChanged(null);
+                    const seg = this.world.roads.findSegmentNear(hit, 6.2);
+                    const bridgeClr = seg
+                      ? getSegmentBridgeClearance(
+                          seg,
+                          this.world.roads,
+                          this.world.terrain,
+                          this.world.weather.tideOffset,
+                        )
+                      : null;
+                    if (seg && (isTunnelRoadType(seg.type) || bridgeClr !== null)) {
+                      this.onPlaySound?.('select_entity');
+                      this.onSelectionChanged({ kind: 'road', id: seg.id });
+                    } else {
+                      this.onSelectionChanged(null);
+                    }
                   }
                 }
               }
@@ -1256,7 +1560,11 @@ export class ToolController {
       const dist = Math.hypot(e.clientX - this.rightDownPos.x, e.clientY - this.rightDownPos.y);
       this.rightDownPos = null;
       if (dist < 5 && this.draftStep !== 'idle') {
-        this.cancelDraft();
+        if (this.draftStep === 'choosing_suggestion') {
+          this.cancelRoadSuggestions();
+        } else {
+          this.cancelDraft();
+        }
         if (this.hoverPoint) this.updateHoverPreview(this.hoverPoint);
       }
     }
@@ -1265,7 +1573,10 @@ export class ToolController {
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     if (e.code === 'Escape') {
-      if (this.draftStep !== 'idle') {
+      if (this.draftStep === 'choosing_suggestion') {
+        this.cancelRoadSuggestions();
+        e.preventDefault();
+      } else if (this.draftStep !== 'idle') {
         this.cancelDraft();
         e.preventDefault();
       } else if (this.activeTool !== 'select') {
@@ -1276,8 +1587,23 @@ export class ToolController {
         this.onRequestExitTool?.();
         e.preventDefault();
       }
+    } else if (
+      this.isRoadTool(this.activeTool) &&
+      this.roadSuggestions.length > 0 &&
+      (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3' || e.code === 'Digit4')
+    ) {
+      const idx = Number(e.code.slice(5)) - 1;
+      const opt = this.roadSuggestions[idx];
+      if (opt) {
+        this.applyRoadSuggestion(opt.id);
+        e.preventDefault();
+      }
     } else if (e.code === 'KeyC' && this.isRoadTool(this.activeTool)) {
       this.setRoadDrawMode(this.roadDrawMode === 'straight' ? 'curve' : 'straight');
+    } else if (e.code === 'BracketLeft' && this.isRoadTool(this.activeTool)) {
+      this.setBridgeHeightOffset(this.bridgeHeightOffset - 1);
+    } else if (e.code === 'BracketRight' && this.isRoadTool(this.activeTool)) {
+      this.setBridgeHeightOffset(this.bridgeHeightOffset + 1);
     } else if (e.code === 'KeyX' && this.getToolZone(this.activeTool)) {
       this.setZoneBrushMode(this.zoneBrushMode === 'paint' ? 'unzone' : 'paint');
     }

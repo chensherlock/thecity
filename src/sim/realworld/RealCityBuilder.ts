@@ -1,4 +1,9 @@
-import type { MapSizeOption } from '../TerrainData';
+import {
+  inferBiomeFromLocation,
+  type MapSizeOption,
+  type TerrainBiome,
+  type TerrainPreset,
+} from '../TerrainData';
 import type { WorldState } from '../WorldState';
 import { isGroundRoadType } from '../road/RoadElevation';
 import type { RoadType, Vec2 } from '../road/RoadTypes';
@@ -20,6 +25,7 @@ export interface RealCityImportSummary {
   servicesPlaced: number;
   population: number;
   hasWater: boolean;
+  biome: TerrainBiome;
   sourcesUsed: string[];
   warnings: string[];
 }
@@ -54,22 +60,25 @@ export function buildCustomTerrainGrid(
   const gridSegments = gridCols - 1;
   const step = mapSize / gridSegments;
 
-  // Determine land floor elevation so inland cities don't flood while coastal areas show real shorelines
+  // Determine land floor & peak elevation so inland cities don't flood and continental scales retain crisp relief
   let landFloor = 0.5;
   if (demGridMeters && demGridMeters.length === total) {
     let positiveMin = Infinity;
+    let positiveMax = -Infinity;
     let validCount = 0;
     for (let i = 0; i < total; i++) {
       const m = demGridMeters[i];
       if (!Number.isFinite(m)) continue;
       validCount += 1;
-      if (m > 0.35 && m < positiveMin) {
-        positiveMin = m;
+      if (m > 0.35) {
+        if (m < positiveMin) positiveMin = m;
+        if (m > positiveMax) positiveMax = m;
       }
     }
     if (validCount > 0 && Number.isFinite(positiveMin)) {
       landFloor = positiveMin;
     }
+    const maxRel = Number.isFinite(positiveMax) ? Math.max(1, positiveMax - landFloor) : 1;
 
     for (let i = 0; i < total; i++) {
       const elev = demGridMeters[i];
@@ -80,7 +89,10 @@ export function buildCustomTerrainGrid(
         heights[i] = Math.max(-3.6, -1.6 + elev * 0.4);
       } else {
         const rel = Math.max(0, elev - landFloor);
-        heights[i] = 1.65 + Math.min(16.5, Math.pow(rel, 0.72) * 0.28);
+        heights[i] =
+          maxRel <= 300
+            ? 1.65 + Math.min(16.5, Math.pow(rel, 0.72) * 0.28)
+            : 1.65 + Math.pow(rel / maxRel, 0.65) * 16.5;
       }
     }
 
@@ -227,9 +239,44 @@ export function applyRealCityToWorld(
   data: RealCityMapData,
   config: RealCityImportConfig,
 ): RealCityImportSummary {
+  let avgLandMeters: number | undefined;
+  let maxMeters = data.stats.demMaxMeters ?? undefined;
+  let minMeters = data.stats.demMinMeters ?? undefined;
+  let waterCells = 0;
+  let landCells = 0;
+  let landSum = 0;
+
+  if (data.demGridMeters && data.demGridMeters.length > 0) {
+    let demMin = Infinity;
+    let demMax = -Infinity;
+    for (let i = 0; i < data.demGridMeters.length; i++) {
+      const elev = data.demGridMeters[i];
+      if (!Number.isFinite(elev)) continue;
+      if (elev < demMin) demMin = elev;
+      if (elev > demMax) demMax = elev;
+      if (elev <= 0.35) {
+        waterCells += 1;
+      } else {
+        landCells += 1;
+        landSum += elev;
+      }
+    }
+    if (Number.isFinite(demMin)) minMeters = demMin;
+    if (Number.isFinite(demMax)) maxMeters = demMax;
+    if (landCells > 0) avgLandMeters = landSum / landCells;
+  }
+
+  const totalCells = waterCells + landCells;
+  const waterFrac = totalCells > 0 ? waterCells / totalCells : 0;
+  const relief =
+    maxMeters !== undefined && minMeters !== undefined ? Math.max(0, maxMeters - minMeters) : 0;
+  const inferredTerrainType: TerrainPreset =
+    waterFrac > 0.35 ? 'island' : relief > 600 ? 'hills' : waterFrac > 0.08 ? 'valley' : 'plains';
+  const biome = inferBiomeFromLocation(data.preset.lat, data.preset.lon, avgLandMeters, maxMeters);
+
   world.configureNewCity({
     cityName: config.cityName,
-    terrainType: 'plains',
+    terrainType: inferredTerrainType,
     mapSize: config.mapSize,
     startingTreasury: config.startingTreasury,
     seed: config.seed,
@@ -246,6 +293,9 @@ export function applyRealCityToWorld(
     data.waterLines,
   );
   world.terrain.applyCustomHeightGrid(customHeights);
+  world.terrain.biome = biome;
+  world.terrain.isRealWorld = true;
+  world.terrain.version += 1;
 
   let roadsBuilt = 0;
   let buildingsSpawned = 0;
@@ -421,6 +471,7 @@ export function applyRealCityToWorld(
     servicesPlaced,
     population: snap.population,
     hasWater,
+    biome,
     sourcesUsed: [...data.stats.sourcesUsed],
     warnings: [...data.stats.warnings],
   };

@@ -652,6 +652,7 @@ export class TrafficRenderer {
     terrain: TerrainData,
     alpha: number,
     nightFactor = 0,
+    elapsedSeconds = 0,
   ): void {
     const dummy = this.dummy;
     dummy.rotation.order = 'YXZ';
@@ -774,15 +775,30 @@ export class TrafficRenderer {
         if (v.kind === 'fire_truck') {
           this.svcBaseMesh.setColorAt(svcCount, color.setHex(0xd9443b));
           this.svcTopMesh.setColorAt(svcCount, color.setHex(0xf2eee6));
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(0xfbbf24));
+          const flash = v.emergencyIncidentId
+            ? Math.sin(elapsedSeconds * 14 + svcCount) > 0
+              ? 0xff2222
+              : 0xfbbf24
+            : 0xfbbf24;
+          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
         } else if (v.kind === 'police_car') {
           this.svcBaseMesh.setColorAt(svcCount, color.setHex(0x365578));
           this.svcTopMesh.setColorAt(svcCount, color.setHex(0xf5f5f5));
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(0x38bdf8));
+          const flash = v.emergencyIncidentId
+            ? Math.sin(elapsedSeconds * 16 + svcCount) > 0
+              ? 0xef4444
+              : 0x38bdf8
+            : 0x38bdf8;
+          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
         } else {
           this.svcBaseMesh.setColorAt(svcCount, color.setHex(0xf5f2eb));
           this.svcTopMesh.setColorAt(svcCount, color.setHex(0xd9443b));
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(0xf43f5e));
+          const flash = v.emergencyIncidentId
+            ? Math.sin(elapsedSeconds * 14 + svcCount) > 0
+              ? 0xf43f5e
+              : 0xf8fafc
+            : 0xf43f5e;
+          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
         }
         svcCount += 1;
       } else if (v.kind === 'truck' || v.kind === 'tanker_truck' || v.kind === 'garbage_truck') {

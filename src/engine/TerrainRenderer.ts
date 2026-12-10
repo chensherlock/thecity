@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
 import { PALETTE } from '../assets/Palette';
-import type { TerrainData } from '../sim/TerrainData';
+import { applySnowShader } from '../assets/SnowMaterial';
+import type { SurfaceWaterSystem } from '../sim/SurfaceWaterSystem';
+import type { TerrainBiome, TerrainData } from '../sim/TerrainData';
 
 interface PropGroupRecord {
   meshes: THREE.InstancedMesh[];
@@ -229,6 +231,100 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
+const RAINWATER_VERTEX_SHADER = /* glsl */ `
+  uniform float uHalfSize;
+  uniform float uMapSize;
+  uniform sampler2D uTerrainHeightTex;
+  uniform sampler2D uWaterDepthTex;
+
+  varying vec3 vWorldPos;
+  varying float vDepth;
+  varying float vGroundH;
+  varying vec2 vFlowDir;
+
+  float sampleGroundH(vec2 xz) {
+    vec2 hUv = clamp((xz + uHalfSize) / uMapSize, 0.002, 0.998);
+    vec4 texel = texture2D(uTerrainHeightTex, hUv);
+    float norm = (texel.r * 255.0 * 256.0 + texel.g * 255.0) / 65535.0;
+    return -14.0 + norm * 38.0;
+  }
+
+  void main() {
+    vec3 pos = position;
+    vec2 uv = clamp((pos.xz + uHalfSize) / uMapSize, 0.002, 0.998);
+    vec4 wTex = texture2D(uWaterDepthTex, uv);
+    float depth = ((wTex.r * 255.0 * 256.0 + wTex.g * 255.0) / 65535.0) * 2.2;
+    vec2 flow = vec2(wTex.b * 2.0 - 1.0, wTex.a * 2.0 - 1.0);
+    float groundH = sampleGroundH(pos.xz);
+
+    vDepth = depth;
+    vGroundH = groundH;
+    vFlowDir = flow;
+
+    vec3 displaced = vec3(pos.x, groundH + depth + 0.03, pos.z);
+    vec4 worldPos = modelMatrix * vec4(displaced, 1.0);
+    vWorldPos = worldPos.xyz;
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+const RAINWATER_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uRainIntensity;
+  uniform float uWaterLevel;
+  uniform vec3 uSunDir;
+  uniform vec3 uSunColor;
+  uniform vec3 uSkyColor;
+  uniform vec3 uFogColor;
+  uniform float uFogDensity;
+
+  varying vec3 vWorldPos;
+  varying float vDepth;
+  varying float vGroundH;
+  varying vec2 vFlowDir;
+
+  void main() {
+    if (vDepth < 0.018 || vGroundH <= uWaterLevel + 0.02) discard;
+
+    float flowSpeed = length(vFlowDir);
+    vec2 flowNorm = flowSpeed > 0.01 ? vFlowDir / flowSpeed : vec2(0.7, 0.7);
+    vec2 flowUv = vWorldPos.xz - flowNorm * (uTime * (0.45 + min(1.5, flowSpeed * 2.2)));
+
+    float r1 = sin(dot(flowUv, vec2(3.6, 2.2)) + uTime * 2.1);
+    float r2 = cos(dot(flowUv, vec2(-2.4, 4.1)) - uTime * 1.7);
+    float rainDrop = uRainIntensity > 0.18
+      ? sin(length(fract(vWorldPos.xz * 0.45) - 0.5) * 22.0 - uTime * 8.5) * 0.04 * uRainIntensity
+      : 0.0;
+
+    vec3 N = normalize(vec3(
+      -(r1 * 0.06 + r2 * 0.04 + rainDrop),
+      1.0,
+      -(r2 * 0.06 - r1 * 0.04 + rainDrop)
+    ));
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 L = normalize(uSunDir);
+    vec3 H = normalize(L + V);
+
+    vec3 shallowCol = vec3(0.24, 0.56, 0.66);
+    vec3 deepCol = vec3(0.10, 0.34, 0.48);
+    vec3 waterCol = mix(shallowCol, deepCol, smoothstep(0.03, 0.45, vDepth));
+
+    float ndv = max(dot(N, V), 0.0);
+    float fresnel = 0.08 + 0.92 * pow(1.0 - ndv, 4.0);
+    vec3 col = mix(waterCol, uSkyColor, clamp(fresnel * 0.75, 0.0, 0.8));
+
+    float spec = pow(max(dot(N, H), 0.0), 140.0) * 1.1;
+    col += uSunColor * spec;
+
+    float fogDist = length(cameraPosition - vWorldPos);
+    float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * fogDist * fogDist);
+    col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+    float alpha = smoothstep(0.018, 0.09, vDepth) * mix(0.42, 0.82, smoothstep(0.04, 0.45, vDepth));
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
 /**
  * Builds the stylized low-poly valley terrain, Gerstner ocean shader surface,
  * diorama base skirt, and instanced trees & rocks with dynamic snow & tide support.
@@ -237,17 +333,24 @@ export class TerrainRenderer {
   public readonly group = new THREE.Group();
   public groundMesh!: THREE.Mesh;
   private waterMesh!: THREE.Mesh;
+  private puddleMesh!: THREE.Mesh;
   private strataMesh!: THREE.Mesh;
   private waterWallMesh!: THREE.Mesh;
   private waterShaderMat!: THREE.ShaderMaterial;
+  private puddleShaderMat!: THREE.ShaderMaterial;
   private heightTex!: THREE.DataTexture;
+  private puddleTex!: THREE.DataTexture;
   private readonly heightTexSize = 128;
+  private readonly puddleTexSize = 65;
   private foliageMat: THREE.MeshStandardMaterial | null = null;
   private rockMat: THREE.MeshStandardMaterial | null = null;
   private readonly propGroups: PropGroupRecord[] = [];
   private builtTerrainVersion = -1;
+  private lastWaterTexVersion = -1;
   private lastColorSnow = -1;
   private lastColorTide = 0;
+  private lastColorWetness = 0;
+  private xrayActive = false;
 
   constructor(private terrain: TerrainData) {
     this.buildAll();
@@ -259,12 +362,37 @@ export class TerrainRenderer {
     this.propGroups.length = 0;
     this.foliageMat = null;
     this.rockMat = null;
+    this.xrayActive = false;
     this.terrain = terrain;
     this.buildAll();
   }
 
+  public setTunnelXray(active: boolean): void {
+    if (this.xrayActive === active) return;
+    this.xrayActive = active;
+    const mat = this.groundMesh.material as THREE.MeshStandardMaterial;
+    mat.transparent = active;
+    mat.opacity = active ? 0.28 : 1.0;
+    mat.depthWrite = !active;
+    mat.needsUpdate = true;
+
+    if (this.foliageMat) {
+      this.foliageMat.transparent = active;
+      this.foliageMat.opacity = active ? 0.22 : 1.0;
+      this.foliageMat.depthWrite = !active;
+      this.foliageMat.needsUpdate = true;
+    }
+    if (this.rockMat) {
+      this.rockMat.transparent = active;
+      this.rockMat.opacity = active ? 0.22 : 1.0;
+      this.rockMat.depthWrite = !active;
+      this.rockMat.needsUpdate = true;
+    }
+  }
+
   private buildAll(): void {
     this.heightTex = this.createHeightTexture();
+    this.puddleTex = this.createPuddleTexture();
     this.groundMesh = this.buildTerrainMesh();
     this.group.add(this.groundMesh);
 
@@ -272,6 +400,11 @@ export class TerrainRenderer {
     this.waterMesh = mesh;
     this.waterShaderMat = mat;
     this.group.add(this.waterMesh);
+
+    const puddle = this.buildPuddleMesh();
+    this.puddleMesh = puddle.mesh;
+    this.puddleShaderMat = puddle.mat;
+    this.group.add(this.puddleMesh);
 
     this.strataMesh = this.buildGeologicalStrata();
     this.group.add(this.strataMesh);
@@ -281,8 +414,45 @@ export class TerrainRenderer {
 
     this.populateNature();
     this.builtTerrainVersion = this.terrain.version;
+    this.lastWaterTexVersion = -1;
     this.lastColorSnow = 0;
     this.lastColorTide = 0;
+    this.lastColorWetness = 0;
+  }
+
+  private createPuddleTexture(): THREE.DataTexture {
+    const n = this.puddleTexSize;
+    const data = new Uint8Array(n * n * 4);
+    for (let i = 0; i < n * n; i++) {
+      data[i * 4 + 2] = 128;
+      data[i * 4 + 3] = 128;
+    }
+    const tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private bakePuddleTexture(surfaceWater: SurfaceWaterSystem): void {
+    const n = this.puddleTexSize;
+    const data = this.puddleTex.image.data as Uint8Array;
+    const cols = surfaceWater.cols;
+    for (let i = 0; i < n * n; i++) {
+      const d = i < cols * cols ? surfaceWater.waterDepth[i] : 0;
+      const norm = Math.max(0, Math.min(1, d / 2.2));
+      const val = Math.round(norm * 65535);
+      const fx = i < cols * cols ? surfaceWater.flowX[i] : 0;
+      const fz = i < cols * cols ? surfaceWater.flowZ[i] : 0;
+      const off = i * 4;
+      data[off] = (val >> 8) & 255;
+      data[off + 1] = val & 255;
+      data[off + 2] = Math.round((Math.max(-1, Math.min(1, fx * 2.5)) * 0.5 + 0.5) * 255);
+      data[off + 3] = Math.round((Math.max(-1, Math.min(1, fz * 2.5)) * 0.5 + 0.5) * 255);
+    }
+    this.puddleTex.needsUpdate = true;
   }
 
   private createHeightTexture(): THREE.DataTexture {
@@ -362,19 +532,79 @@ export class TerrainRenderer {
     geo: THREE.BufferGeometry,
     snowAccumulation = 0,
     tideOffset = 0,
+    rainWetness = 0,
   ): void {
     const pos = geo.attributes.position as THREE.BufferAttribute;
     const colorAttr = geo.attributes.color as THREE.BufferAttribute;
     const colors = colorAttr.array as Float32Array;
 
+    const biome: TerrainBiome = this.terrain.biome ?? 'temperate';
     const cRiver = new THREE.Color(PALETTE.riverBed);
-    const cWetSand = new THREE.Color(0x9a8967);
-    const cSand = new THREE.Color(PALETTE.sandBank);
-    const cValley = new THREE.Color(PALETTE.grassValley);
-    const cMeadow = new THREE.Color(PALETTE.grassMeadow);
-    const cHill = new THREE.Color(PALETTE.hillGrass);
-    const cRock = new THREE.Color(PALETTE.hillRock);
-    const cSnow = new THREE.Color(0xf0f6fc);
+    const cWetSand = new THREE.Color(
+      biome === 'arid'
+        ? 0xa48050
+        : biome === 'polar'
+          ? 0x6c777e
+          : biome === 'alpine'
+            ? 0x898477
+            : 0x9a8967,
+    );
+    const cSand = new THREE.Color(
+      biome === 'tropical'
+        ? 0xe6d6a6
+        : biome === 'arid'
+          ? 0xdcb97a
+          : biome === 'alpine'
+            ? 0xb8b2a2
+            : biome === 'polar'
+              ? 0x95a0a6
+              : PALETTE.sandBank,
+    );
+    const cValley = new THREE.Color(
+      biome === 'tropical'
+        ? 0x4e9f52
+        : biome === 'arid'
+          ? 0xd2a868
+          : biome === 'alpine'
+            ? 0x698856
+            : biome === 'polar'
+              ? 0x889b92
+              : PALETTE.grassValley,
+    );
+    const cMeadow = new THREE.Color(
+      biome === 'tropical'
+        ? 0x3e8d4d
+        : biome === 'arid'
+          ? 0xb39a62
+          : biome === 'alpine'
+            ? 0x56774d
+            : biome === 'polar'
+              ? 0x768b85
+              : PALETTE.grassMeadow,
+    );
+    const cHill = new THREE.Color(
+      biome === 'tropical'
+        ? 0x337243
+        : biome === 'arid'
+          ? 0xb6764c
+          : biome === 'alpine'
+            ? 0x4c6847
+            : biome === 'polar'
+              ? 0x6e807a
+              : PALETTE.hillGrass,
+    );
+    const cRock = new THREE.Color(
+      biome === 'tropical'
+        ? 0x667067
+        : biome === 'arid'
+          ? 0x8e674c
+          : biome === 'alpine'
+            ? 0x767d84
+            : biome === 'polar'
+              ? 0x5b646e
+              : PALETTE.hillRock,
+    );
+    const cSnow = new THREE.Color(0xf4f8fd);
     const tmp = new THREE.Color();
 
     const liveWater = this.terrain.waterLevel + tideOffset;
@@ -404,6 +634,14 @@ export class TerrainRenderer {
         }
       }
 
+      if (biome === 'alpine' && vy > 7.8) {
+        const peakSnow = smooth(7.8, 12.6, vy) * (1 - smooth(0.45, 0.78, slope) * 0.65);
+        if (peakSnow > 0) tmp.lerp(cSnow, peakSnow * 0.88);
+      } else if (biome === 'polar' && vy > 2.2) {
+        const tundraSnow = smooth(2.2, 6.5, vy) * (1 - smooth(0.45, 0.78, slope) * 0.5);
+        if (tundraSnow > 0) tmp.lerp(cSnow, tundraSnow * 0.78);
+      }
+
       const sandMask = 1 - smooth(liveWater + 0.18, liveWater + 1.05, vy);
       if (sandMask > 0) {
         tmp.lerp(cSand, sandMask);
@@ -422,6 +660,14 @@ export class TerrainRenderer {
         tmp.lerp(cRiver, riverMask);
       }
 
+      // Subtle soil darkening when rain-soaked
+      if (rainWetness > 0.05 && vy > liveWater + 0.15) {
+        const wetMask = rainWetness * (1 - Math.min(1, snowAccumulation * 1.5)) * 0.24;
+        if (wetMask > 0) {
+          tmp.multiplyScalar(1 - wetMask);
+        }
+      }
+
       // Progressive winter snow accumulation above the tide line
       if (snowAccumulation > 0.01 && vy > liveWater + 0.35) {
         const dryHeightMask = smooth(liveWater + 0.35, liveWater + 1.35, vy);
@@ -429,7 +675,7 @@ export class TerrainRenderer {
         const snowPatch = Math.sin(vx * 0.09 + 1.2) * Math.cos(vz * 0.085) * 0.14 + 0.86;
         const elevBoost = 0.82 + smooth(4.0, 12.0, vy) * 0.18;
         const snowCover = Math.min(
-          0.96,
+          0.97,
           snowAccumulation * dryHeightMask * slopeMask * snowPatch * elevBoost * 1.08,
         );
         if (snowCover > 0) {
@@ -454,6 +700,10 @@ export class TerrainRenderer {
     this.bakeHeightTexture(this.heightTex);
     this.waterShaderMat.uniforms.uHalfSize.value = terrain.halfSize;
     this.waterShaderMat.uniforms.uMapSize.value = terrain.size;
+    this.puddleShaderMat.uniforms.uHalfSize.value = terrain.halfSize;
+    this.puddleShaderMat.uniforms.uMapSize.value = terrain.size;
+    this.puddleShaderMat.uniforms.uWaterLevel.value = terrain.waterLevel;
+    this.lastWaterTexVersion = -1;
 
     const geo = this.groundMesh.geometry;
     const pos = geo.attributes.position as THREE.BufferAttribute;
@@ -462,7 +712,7 @@ export class TerrainRenderer {
     }
     pos.needsUpdate = true;
     geo.computeVertexNormals();
-    this.updateVertexColors(geo, this.lastColorSnow, this.lastColorTide);
+    this.updateVertexColors(geo, this.lastColorSnow, this.lastColorTide, this.lastColorWetness);
 
     this.strataMesh.geometry.dispose();
     this.strataMesh.geometry = this.createGeologicalStrataGeometry();
@@ -538,6 +788,47 @@ export class TerrainRenderer {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.y = 0;
     mesh.renderOrder = 1;
+    return { mesh, mat };
+  }
+
+  private buildPuddleMesh(): {
+    mesh: THREE.Mesh;
+    mat: THREE.ShaderMaterial;
+  } {
+    const segs = Math.max(72, Math.round(this.terrain.size * 0.34));
+    const geo = new THREE.PlaneGeometry(
+      this.terrain.size - 0.8,
+      this.terrain.size - 0.8,
+      segs,
+      segs,
+    );
+    geo.rotateX(-Math.PI / 2);
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uRainIntensity: { value: 0 },
+        uWaterLevel: { value: this.terrain.waterLevel },
+        uHalfSize: { value: this.terrain.halfSize },
+        uMapSize: { value: this.terrain.size },
+        uTerrainHeightTex: { value: this.heightTex },
+        uWaterDepthTex: { value: this.puddleTex },
+        uSunDir: { value: new THREE.Vector3(0.55, 0.72, 0.42).normalize() },
+        uSunColor: { value: new THREE.Color(PALETTE.sunLight) },
+        uSkyColor: { value: new THREE.Color(PALETTE.skyHorizon) },
+        uFogColor: { value: new THREE.Color(PALETTE.fog) },
+        uFogDensity: { value: 0.0022 },
+      },
+      vertexShader: RAINWATER_VERTEX_SHADER,
+      fragmentShader: RAINWATER_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.y = 0;
+    mesh.renderOrder = 2;
+    mesh.visible = false;
     return { mesh, mat };
   }
 
@@ -738,15 +1029,30 @@ export class TerrainRenderer {
     const rockSpots: PropSpot[] = [];
     const flowerSpots: PropSpot[] = [];
 
+    const biome: TerrainBiome = this.terrain.biome ?? 'temperate';
     const half = this.terrain.halfSize - 8;
     const areaFactor = (this.terrain.size / 320) ** 2;
     const attempts = Math.round(1800 * areaFactor);
-    const maxRocks = Math.round(130 * areaFactor);
-    const maxPines = Math.round(420 * areaFactor);
-    const maxRounds = Math.round(280 * areaFactor);
-    const maxFlowers = Math.round(220 * areaFactor);
+    const maxRocks = Math.round(
+      (biome === 'arid' || biome === 'alpine' ? 165 : biome === 'polar' ? 140 : 130) * areaFactor,
+    );
+    const maxPines = Math.round(
+      (biome === 'arid' ? 0 : biome === 'polar' ? 65 : biome === 'alpine' ? 480 : biome === 'tropical' ? 90 : 420) *
+        areaFactor,
+    );
+    const maxRounds = Math.round(
+      (biome === 'arid' ? 24 : biome === 'polar' ? 0 : biome === 'tropical' ? 420 : 280) * areaFactor,
+    );
+    const maxFlowers = Math.round(
+      (biome === 'arid' || biome === 'polar' ? 0 : biome === 'tropical' ? 280 : 220) * areaFactor,
+    );
     const openCenterRadius = Math.min(42, this.terrain.halfSize * 0.26);
     const flowerPalette = [0xfef08a, 0xf9a8d4, 0xfb923c, 0xfaf5ff];
+    const scrubLeaves = [0x8b9454, 0x9ea15f, 0x7b884c];
+    const desertRocks = [0xb98258, 0xa87148, 0xc9966b];
+    const alpineRocks = [0x7e858c, 0x6b727a, 0x90979e];
+    const rockPalette =
+      biome === 'arid' ? desertRocks : biome === 'alpine' || biome === 'polar' ? alpineRocks : PALETTE.rock;
 
     for (let i = 0; i < attempts; i++) {
       const x = (rand() * 2 - 1) * half;
@@ -763,7 +1069,7 @@ export class TerrainRenderer {
       const slope = this.terrain.getSlopeAt(x, z);
       if (slope > 0.52) continue;
 
-      if (slope > 0.34 || rand() < 0.08) {
+      if (slope > 0.34 || rand() < (biome === 'arid' || biome === 'polar' ? 0.22 : 0.08)) {
         if (rockSpots.length < maxRocks) {
           rockSpots.push({
             x,
@@ -771,14 +1077,30 @@ export class TerrainRenderer {
             z,
             scale: 0.6 + rand() * 1.15,
             rotY: rand() * Math.PI * 2,
-            colorHex: PALETTE.rock[Math.floor(rand() * PALETTE.rock.length)],
+            colorHex: rockPalette[Math.floor(rand() * rockPalette.length)],
           });
         }
         continue;
       }
 
-      // Higher elevations favor stylized pines; lower valley favors warm broadleaf trees
-      const isPine = y > 5.0 ? rand() < 0.78 : rand() < 0.45;
+      if (biome === 'arid' && rand() < 0.72) continue;
+
+      // Biome-specific pine vs broadleaf mix
+      const isPine =
+        biome === 'polar'
+          ? true
+          : biome === 'arid'
+            ? false
+            : biome === 'alpine'
+              ? y > 3.0
+                ? rand() < 0.9
+                : rand() < 0.72
+              : biome === 'tropical'
+                ? rand() < 0.14
+                : y > 5.0
+                  ? rand() < 0.78
+                  : rand() < 0.45;
+
       if (isPine && pineSpots.length < maxPines) {
         pineSpots.push({
           x,
@@ -789,13 +1111,14 @@ export class TerrainRenderer {
           colorHex: PALETTE.pineLeaves[Math.floor(rand() * PALETTE.pineLeaves.length)],
         });
       } else if (!isPine && roundSpots.length < maxRounds) {
+        const roundPalette = biome === 'arid' ? scrubLeaves : PALETTE.roundLeaves;
         roundSpots.push({
           x,
           y: y - 0.1,
           z,
-          scale: 0.8 + rand() * 0.55,
+          scale: biome === 'arid' ? 0.48 + rand() * 0.35 : 0.8 + rand() * 0.55,
           rotY: rand() * Math.PI * 2,
-          colorHex: PALETTE.roundLeaves[Math.floor(rand() * PALETTE.roundLeaves.length)],
+          colorHex: roundPalette[Math.floor(rand() * roundPalette.length)],
         });
       } else if (y < 5.5 && flowerSpots.length < maxFlowers && rand() < 0.45) {
         flowerSpots.push({
@@ -825,6 +1148,7 @@ export class TerrainRenderer {
       roughness: 0.86,
       flatShading: false,
     });
+    applySnowShader(foliageMat, { isInstanced: true, liftMeters: 0.06 });
     this.foliageMat = foliageMat;
 
     // 1) Pine trees (flared trunk + 3 layered staggered needle tiers)
@@ -948,6 +1272,7 @@ export class TerrainRenderer {
         roughness: 0.94,
         flatShading: false,
       });
+      applySnowShader(rockMat, { isInstanced: true, liftMeters: 0.06 });
       this.rockMat = rockMat;
       const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockSpots.length);
       rocks.castShadow = true;
@@ -1078,7 +1403,7 @@ export class TerrainRenderer {
     }
   }
 
-  /** Updates Gerstner ocean shader uniforms, live tidal surface, and gradual terrain snow */
+  /** Updates Gerstner ocean shader uniforms, live tidal surface, rainwater pools, and gradual terrain snow */
   public update(
     elapsedSeconds: number,
     windStrength = 0.25,
@@ -1089,6 +1414,8 @@ export class TerrainRenderer {
     skyColor?: THREE.Color,
     fogColor?: THREE.Color,
     fogDensity = 0.0022,
+    surfaceWater?: SurfaceWaterSystem,
+    rainIntensity = 0,
   ): void {
     const u = this.waterShaderMat.uniforms;
     u.uTime.value = elapsedSeconds;
@@ -1099,6 +1426,26 @@ export class TerrainRenderer {
     if (skyColor) (u.uSkyColor.value as THREE.Color).copy(skyColor);
     if (fogColor) (u.uFogColor.value as THREE.Color).copy(fogColor);
     u.uFogDensity.value = fogDensity;
+
+    // Update downhill-flowing rainwater accumulation surface
+    if (surfaceWater && surfaceWater.maxDepth > 0.015) {
+      this.puddleMesh.visible = true;
+      if (surfaceWater.version !== this.lastWaterTexVersion) {
+        this.lastWaterTexVersion = surfaceWater.version;
+        this.bakePuddleTexture(surfaceWater);
+      }
+      const pu = this.puddleShaderMat.uniforms;
+      pu.uTime.value = elapsedSeconds;
+      pu.uRainIntensity.value = rainIntensity;
+      pu.uWaterLevel.value = this.terrain.waterLevel + tideOffset;
+      if (sunDir) (pu.uSunDir.value as THREE.Vector3).copy(sunDir).normalize();
+      if (sunColor) (pu.uSunColor.value as THREE.Color).copy(sunColor);
+      if (skyColor) (pu.uSkyColor.value as THREE.Color).copy(skyColor);
+      if (fogColor) (pu.uFogColor.value as THREE.Color).copy(fogColor);
+      pu.uFogDensity.value = fogDensity;
+    } else {
+      this.puddleMesh.visible = false;
+    }
 
     // Raise/lower diorama edge cross-section water wall smoothly with tide
     this.waterWallMesh.position.y = tideOffset;
@@ -1111,19 +1458,24 @@ export class TerrainRenderer {
       this.rockMat.emissiveIntensity = snowAccumulation * 0.35;
     }
 
-    // Recompute terrain vertex colors when snow or intertidal wetness shifts meaningfully
+    const wetness = surfaceWater?.wetness ?? 0;
+
+    // Recompute terrain vertex colors when snow, wetness, or intertidal tide shifts meaningfully
     if (
       Math.abs(snowAccumulation - this.lastColorSnow) > 0.015 ||
-      Math.abs(tideOffset - this.lastColorTide) > 0.025
+      Math.abs(tideOffset - this.lastColorTide) > 0.025 ||
+      Math.abs(wetness - this.lastColorWetness) > 0.05
     ) {
       this.lastColorSnow = snowAccumulation;
       this.lastColorTide = tideOffset;
-      this.updateVertexColors(this.groundMesh.geometry, snowAccumulation, tideOffset);
+      this.lastColorWetness = wetness;
+      this.updateVertexColors(this.groundMesh.geometry, snowAccumulation, tideOffset, wetness);
     }
   }
 
   public dispose(): void {
     this.heightTex?.dispose();
+    this.puddleTex?.dispose();
     this.group.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();

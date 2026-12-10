@@ -34,6 +34,17 @@ describe('SimClock', () => {
     expect(steps).toBe(0);
     expect(clock.getTick()).toBe(0);
   });
+
+  it('advances full 8x and 16x steps per 0.1s delta without clamping below target speed', () => {
+    const clock = new SimClock();
+    clock.setSpeed(8);
+    expect(clock.advance(0.1, () => {})).toBe(8);
+    expect(clock.getTick()).toBe(8);
+
+    clock.setSpeed(16);
+    expect(clock.advance(0.1, () => {})).toBe(16);
+    expect(clock.getTick()).toBe(24);
+  });
 });
 
 describe('TerrainData', () => {

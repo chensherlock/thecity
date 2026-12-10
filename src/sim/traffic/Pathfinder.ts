@@ -13,6 +13,7 @@ export function findLanePath(
   startLaneId: string,
   goalSegmentId: string,
   maxExpansions = 600,
+  blockedSegmentIds?: ReadonlySet<string>,
 ): string[] | null {
   const startLane = graph.lanes.get(startLaneId);
   if (!startLane) return null;
@@ -68,6 +69,9 @@ export function findLanePath(
       if (closed.has(nextId)) continue;
       const nextLane = graph.lanes.get(nextId);
       if (!nextLane || nextLane.isMetro !== startLane.isMetro) continue;
+      if (blockedSegmentIds && nextLane.segmentId && blockedSegmentIds.has(nextLane.segmentId)) {
+        continue;
+      }
 
       const baseCost =
         (nextLane.length / Math.max(1, nextLane.speedLimit)) *

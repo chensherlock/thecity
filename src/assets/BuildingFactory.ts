@@ -7,6 +7,7 @@ import {
 } from '../sim/zoning/ZoneTypes';
 import { PALETTE } from './Palette';
 import { getProceduralTextures } from './ProceduralTextures';
+import { applySnowShader, setGlobalSnowUniform } from './SnowMaterial';
 import type { SmokeEmitterSpec } from './SmokeTypes';
 
 type SurfaceKind =
@@ -135,6 +136,8 @@ function getMat(
     matCache.set(key, mat);
     if (kind === 'windowRes' || kind === 'windowCom' || kind === 'lamp') {
       windowMaterials.add(mat);
+    } else {
+      applySnowShader(mat);
     }
     if (kind === 'roof') {
       roofBaseColors.set(mat, { color: new THREE.Color(hex), roughness });
@@ -147,6 +150,7 @@ const SNOW_ROOF_COLOR = new THREE.Color(0xeef5fc);
 
 export function setBuildingSnowLevel(snow: number): void {
   const s = Math.max(0, Math.min(1, snow));
+  setGlobalSnowUniform(s);
   for (const [mat, base] of roofBaseColors) {
     mat.color.copy(base.color).lerp(SNOW_ROOF_COLOR, s * 0.92);
     mat.roughness = base.roughness + (0.95 - base.roughness) * s;

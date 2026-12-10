@@ -1,11 +1,31 @@
 import type { TerrainData } from '../TerrainData';
-import { evalQuadBezier, evalQuadBezierTangent } from '../road/BezierMath';
+import {
+  closestPointOnQuadBezier,
+  evalQuadBezier,
+  evalQuadBezierTangent,
+} from '../road/BezierMath';
+import { getSegmentBridgeClearance } from '../road/RoadElevation';
 import type { RoadGraph } from '../road/RoadGraph';
 import { ROAD_SPECS, type Vec2 } from '../road/RoadTypes';
 import type { ServiceSystem } from '../services/ServiceSystem';
 
 export type BoatKind = 'sailboat' | 'ferry' | 'cargo_ship' | 'cruise_ship';
 export type BoatState = 'cruising' | 'docking' | 'boarding';
+
+export const BOAT_AIR_DRAFT: Record<BoatKind, number> = {
+  ferry: 3.2,
+  cargo_ship: 5.0,
+  sailboat: 6.0,
+  cruise_ship: 7.6,
+};
+
+interface BridgeClearanceSpan {
+  p0: Vec2;
+  p1: Vec2;
+  p2: Vec2;
+  halfW: number;
+  clearance: number;
+}
 
 export interface PierStats {
   pierId: string;
@@ -32,6 +52,8 @@ export interface Boat {
   currentCellKey: string;
   prevCellKey: string | null;
   bobPhase: number;
+  airDraft: number;
+  blockedByBridge: boolean;
   passengers: number;
   capacity: number;
   state: BoatState;
@@ -202,7 +224,64 @@ export class BoatSystem {
     return best;
   }
 
-  private findCellPath(startKey: string, endKey: string): string[] | null {
+  public isBoatBlockedAt(
+    x: number,
+    z: number,
+    airDraft: number,
+    roads: RoadGraph,
+    terrain: TerrainData,
+    tideOffset = 0,
+  ): boolean {
+    const spans = this.collectBridgeSpans(roads, terrain, tideOffset);
+    return this.isBlockedByBridgeSpans(x, z, airDraft, spans);
+  }
+
+  private isBlockedByBridgeSpans(
+    x: number,
+    z: number,
+    airDraft: number,
+    bridgeSpans: ReadonlyArray<BridgeClearanceSpan>,
+  ): boolean {
+    for (let i = 0; i < bridgeSpans.length; i++) {
+      const span = bridgeSpans[i];
+      if (airDraft <= span.clearance) continue;
+      const hit = closestPointOnQuadBezier(span.p0, span.p1, span.p2, { x, z }, 16);
+      const r = span.halfW + 4.2;
+      if (hit.distSq <= r * r) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private collectBridgeSpans(
+    roads: RoadGraph | undefined,
+    terrain: TerrainData,
+    tideOffset: number,
+  ): BridgeClearanceSpan[] {
+    const spans: BridgeClearanceSpan[] = [];
+    if (!roads) return spans;
+    for (const seg of roads.segments.values()) {
+      const clearance = getSegmentBridgeClearance(seg, roads, terrain, tideOffset);
+      if (clearance === null) continue;
+      const curve = roads.getSegmentCurve(seg);
+      spans.push({
+        p0: curve.p0,
+        p1: curve.p1,
+        p2: curve.p2,
+        halfW: ROAD_SPECS[seg.type].totalWidth * 0.5,
+        clearance,
+      });
+    }
+    return spans;
+  }
+
+  private findCellPath(
+    startKey: string,
+    endKey: string,
+    airDraft = 0,
+    bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
+  ): string[] | null {
     if (startKey === endKey) return [];
     const startCell = this.waterCells.get(startKey);
     const endCell = this.waterCells.get(endKey);
@@ -241,6 +320,14 @@ export class BoatSystem {
 
       for (const nb of neighbors) {
         if (!visited.has(nb)) {
+          const nbCell = this.waterCells.get(nb);
+          if (
+            nbCell &&
+            bridgeSpans.length > 0 &&
+            this.isBlockedByBridgeSpans(nbCell.x, nbCell.z, airDraft, bridgeSpans)
+          ) {
+            continue;
+          }
           visited.add(nb);
           parent.set(nb, currKey);
           queue.push(nb);
@@ -306,6 +393,7 @@ export class BoatSystem {
     services?: ServiceSystem,
     population = 0,
     roads?: RoadGraph,
+    tideOffset = 0,
   ): void {
     if (this.builtTerrainRef !== terrain || this.builtTerrainVersion !== terrain.version) {
       this.rebuildWaterGrid(terrain);
@@ -316,14 +404,26 @@ export class BoatSystem {
       return;
     }
 
+    const bridgeSpans = this.collectBridgeSpans(roads, terrain, tideOffset);
+
     // Collect bridge pylon leg coordinates so boats navigate cleanly beneath spans without grazing piers
     const bridgeObstacles: Array<{ x: number; z: number; r: number }> = [];
     if (roads) {
       for (const seg of roads.segments.values()) {
-        if (seg.type !== 'road_bridge') continue;
+        const isAutoBridgeCandidate =
+          (seg.type === 'road_2lane' || seg.type === 'road_4lane') && seg.length >= 34;
+        if (seg.type !== 'road_bridge' && !isAutoBridgeCandidate) continue;
         const curve = roads.getSegmentCurve(seg);
+        if (isAutoBridgeCandidate) {
+          let waterHits = 0;
+          for (let s = 1; s <= 5; s++) {
+            const sp = evalQuadBezier(curve.p0, curve.p1, curve.p2, s / 6);
+            if (terrain.getHeightAt(sp.x, sp.z) < terrain.waterLevel + 0.25) waterHits += 1;
+          }
+          if (waterHits < 1) continue;
+        }
         const towerTs = seg.length >= 65 ? [0.32, 0.68] : seg.length >= 24 ? [0.5] : [];
-        const halfW = ROAD_SPECS.road_bridge.totalWidth * 0.5 - 0.1;
+        const halfW = ROAD_SPECS[seg.type].totalWidth * 0.5 - 0.1;
         for (const tt of towerTs) {
           const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
           const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
@@ -406,14 +506,19 @@ export class BoatSystem {
         if (b.dockTimer <= 0) {
           b.state = 'cruising';
           b.speed = b.cruiseSpeed;
-          this.assignNextPierTarget(b, dockInfos, dockByPierId.get(b.targetPierId ?? ''));
+          this.assignNextPierTarget(
+            b,
+            dockInfos,
+            dockByPierId.get(b.targetPierId ?? ''),
+            bridgeSpans,
+          );
         }
         continue;
       }
 
       if (b.kind === 'ferry' && dockInfos.length > 0) {
         if (!b.targetPierId || !dockByPierId.has(b.targetPierId)) {
-          this.assignNextPierTarget(b, dockInfos);
+          this.assignNextPierTarget(b, dockInfos, undefined, bridgeSpans);
         }
       } else if (b.targetPierId !== null && dockInfos.length === 0) {
         b.originPierId = null;
@@ -462,10 +567,16 @@ export class BoatSystem {
         let nextCell: WaterCell | null = null;
         if (b.pathKeys.length > 0) {
           const nextKey = b.pathKeys.shift()!;
-          nextCell = this.waterCells.get(nextKey) ?? null;
+          const cand = this.waterCells.get(nextKey) ?? null;
+          if (cand && !this.isBlockedByBridgeSpans(cand.x, cand.z, b.airDraft, bridgeSpans)) {
+            nextCell = cand;
+          } else {
+            b.pathKeys = [];
+          }
         }
         if (!nextCell) {
-          nextCell = this.pickNextCell(b) ?? this.findNearestWaterCell(b.x, b.z, 28);
+          nextCell =
+            this.pickNextCell(b, bridgeSpans) ?? this.findNearestWaterCell(b.x, b.z, 28);
         }
         if (!nextCell) {
           this.boats.delete(id);
@@ -541,8 +652,24 @@ export class BoatSystem {
 
       const nextX = b.x + Math.sin(b.angle) * b.speed * dt;
       const nextZ = b.z + Math.cos(b.angle) * b.speed * dt;
-      // Keep hull strictly in water (prevents clipping onto shallow shoreline/land)
-      if (terrain.getHeightAt(nextX, nextZ) < terrain.waterLevel - 0.12) {
+      const lowBridgeBlocked = this.isBlockedByBridgeSpans(
+        nextX,
+        nextZ,
+        b.airDraft,
+        bridgeSpans,
+      );
+      b.blockedByBridge = lowBridgeBlocked;
+      // Keep hull strictly in water and clear of too-low bridges
+      if (lowBridgeBlocked) {
+        b.angle += Math.PI * 0.85 * dt;
+        b.speed = Math.max(0.5, b.speed * 0.45);
+        b.pathKeys = [];
+        const alt = this.pickNextCell(b, bridgeSpans);
+        if (alt) {
+          b.targetX = alt.x;
+          b.targetZ = alt.z;
+        }
+      } else if (terrain.getHeightAt(nextX, nextZ) < terrain.waterLevel - 0.12) {
         b.x = nextX;
         b.z = nextZ;
       } else {
@@ -555,6 +682,7 @@ export class BoatSystem {
     b: Boat,
     dockInfos: PierDockInfo[],
     departedDock?: PierDockInfo,
+    bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
   ): void {
     b.pathKeys = [];
     if (dockInfos.length === 0) {
@@ -579,7 +707,7 @@ export class BoatSystem {
       const startIdx = Math.floor(this.rand() * others.length);
       for (let i = 0; i < others.length; i++) {
         const cand = others[(startIdx + i) % others.length];
-        const path = this.findCellPath(b.currentCellKey, cand.dockCell.key);
+        const path = this.findCellPath(b.currentCellKey, cand.dockCell.key, b.airDraft, bridgeSpans);
         if (path && path.length > 0) {
           chosen = cand;
           bestPath = path;
@@ -611,7 +739,7 @@ export class BoatSystem {
     if (bestPath) {
       b.pathKeys = bestPath;
     } else {
-      const path = this.findCellPath(b.currentCellKey, chosen.dockCell.key);
+      const path = this.findCellPath(b.currentCellKey, chosen.dockCell.key, b.airDraft, bridgeSpans);
       if (path && path.length > 0) {
         b.pathKeys = path;
       }
@@ -663,6 +791,8 @@ export class BoatSystem {
       currentCellKey: startCell.key,
       prevCellKey: null,
       bobPhase: this.rand() * Math.PI * 2,
+      airDraft: BOAT_AIR_DRAFT.ferry,
+      blockedByBridge: false,
       passengers,
       capacity,
       state: 'cruising',
@@ -720,6 +850,8 @@ export class BoatSystem {
       currentCellKey: nb.key,
       prevCellKey: startCell.key,
       bobPhase: this.rand() * Math.PI * 2,
+      airDraft: BOAT_AIR_DRAFT.cruise_ship,
+      blockedByBridge: false,
       passengers,
       capacity,
       state: 'cruising',
@@ -791,6 +923,8 @@ export class BoatSystem {
       currentCellKey: nb.key,
       prevCellKey: startCell.key,
       bobPhase: this.rand() * Math.PI * 2,
+      airDraft: BOAT_AIR_DRAFT[kind],
+      blockedByBridge: false,
       passengers,
       capacity,
       state: 'cruising',
@@ -804,7 +938,10 @@ export class BoatSystem {
     });
   }
 
-  private pickNextCell(boat: Boat): WaterCell | null {
+  private pickNextCell(
+    boat: Boat,
+    bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
+  ): WaterCell | null {
     const curr = this.waterCells.get(boat.currentCellKey);
     if (!curr || curr.neighbors.length === 0) return null;
 
@@ -817,6 +954,12 @@ export class BoatSystem {
     for (const key of curr.neighbors) {
       const cand = this.waterCells.get(key);
       if (!cand) continue;
+      if (
+        bridgeSpans.length > 0 &&
+        this.isBlockedByBridgeSpans(cand.x, cand.z, boat.airDraft, bridgeSpans)
+      ) {
+        continue;
+      }
       if (
         (boat.kind === 'cargo_ship' || boat.kind === 'cruise_ship') &&
         cand.neighbors.length < 4 &&

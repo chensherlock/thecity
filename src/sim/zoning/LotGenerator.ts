@@ -4,7 +4,7 @@ import {
   evalQuadBezier,
   evalQuadBezierTangent,
 } from '../road/BezierMath';
-import { isZonableRoadType } from '../road/RoadElevation';
+import { isTunnelRoadType, isZonableRoadType } from '../road/RoadElevation';
 import type { RoadGraph } from '../road/RoadGraph';
 import { ROAD_SPECS, type QuadCurve, type RoadType } from '../road/RoadTypes';
 import type { ServiceSystem } from '../services/ServiceSystem';
@@ -150,8 +150,8 @@ export function generateCandidateLots(
         let hitsRoad = false;
         for (let i = 0; i < allSegments.length; i++) {
           const other = allSegments[i];
-          if (other.type === 'road_tunnel') {
-            const portalR = ROAD_SPECS.road_tunnel.totalWidth * 0.5 + LOT_SIZE * 0.72 + 2.5;
+          if (isTunnelRoadType(other.type)) {
+            const portalR = ROAD_SPECS[other.type].totalWidth * 0.5 + LOT_SIZE * 0.72 + 2.5;
             if (
               Math.hypot(other.startX - lx, other.startZ - lz) < portalR ||
               Math.hypot(other.endX - lx, other.endZ - lz) < portalR
@@ -159,7 +159,7 @@ export function generateCandidateLots(
               hitsRoad = true;
               break;
             }
-            const tClear = ROAD_SPECS.road_tunnel.totalWidth * 0.5 + LOT_SIZE * 0.56;
+            const tClear = ROAD_SPECS[other.type].totalWidth * 0.5 + LOT_SIZE * 0.56;
             const hit = closestPointOnQuadBezier(
               other.curve.p0,
               other.curve.p1,

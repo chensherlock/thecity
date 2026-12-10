@@ -14,6 +14,7 @@ import type {
   RealCityImportConfig,
   RealCityImportSummary,
 } from '../sim/realworld/RealCityBuilder';
+import type { DisasterKind, IncidentKind } from '../sim/EmergencySystem';
 import type { WeatherMode } from '../sim/WeatherSystem';
 import type {
   ActiveTool,
@@ -22,6 +23,7 @@ import type {
   SerializedWorldV1,
   WorldSnapshot,
 } from '../sim/WorldState';
+import type { RoadRouteSuggestion } from '../sim/road/RoadRoutePlanner';
 import type { RoadDrawMode } from '../sim/road/RoadTypes';
 import type { OverlayMode, TaxRates } from '../sim/services/ServiceTypes';
 import type { ZoneBrushMode, ZoneBrushSize } from '../sim/zoning/ZoneTypes';
@@ -31,6 +33,11 @@ interface HudState {
   fps: number;
   activeTool: ActiveTool;
   roadDrawMode: RoadDrawMode;
+  bridgeHeightOffset: number;
+  roadSuggestions: RoadRouteSuggestion[];
+  highlightedSuggestionId: string | null;
+  choosingRoadSuggestion: boolean;
+  roadSuggestionReason: string;
   zoneBrushMode: ZoneBrushMode;
   zoneBrushSize: ZoneBrushSize;
   terraformBrushSize: TerraformBrushSize;
@@ -62,6 +69,17 @@ interface HudState {
   setSpeed: (speed: SimSpeed) => void;
   setActiveTool: (tool: ActiveTool) => void;
   setRoadDrawMode: (mode: RoadDrawMode) => void;
+  setBridgeHeightOffset: (offset: number) => void;
+  hoverRoadSuggestion: (id: string | null) => void;
+  applyRoadSuggestion: (id: string) => void;
+  cancelRoadSuggestions: () => void;
+  setSelectedBridgeHeight: (offset: number) => void;
+  toggleTunnelXray: () => void;
+  demolishSelectedRoad: () => void;
+  triggerIncident: (kind: IncidentKind) => void;
+  triggerDisaster: (kind: DisasterKind) => void;
+  setAutoEventsEnabled: (enabled: boolean) => void;
+  focusCameraAt: (x: number, z: number) => void;
   setZoneBrushMode: (mode: ZoneBrushMode) => void;
   setZoneBrushSize: (size: ZoneBrushSize) => void;
   setTerraformBrushSize: (size: TerraformBrushSize) => void;
@@ -73,6 +91,7 @@ interface HudState {
   setSoundVolume: (volume: number) => void;
   toggleBudgetPanel: () => void;
   toggleAIPanel: () => void;
+  closeAIPanel: () => void;
   toggleCheatPanel: () => void;
   toggleSaveModal: () => void;
   closeAllPanels: () => void;
@@ -98,16 +117,21 @@ interface HudState {
 const initialSnapshot: WorldSnapshot = {
   cityName: '晨曦河谷',
   terrainType: 'valley',
+  terrainBiome: 'temperate',
+  isRealWorld: false,
   mapSize: 320,
   terrainSeed: 42,
-  treasury: 50000,
+  treasury: 100000,
   weeklyIncome: 0,
   population: 0,
   happiness: 76,
   roadCount: 0,
+  floodedRoadCount: 0,
+  floodedTunnelCount: 0,
   buildingCount: 0,
   serviceCount: 0,
   vehicleCount: 0,
+  roadPassengerCount: 0,
   pedestrianCount: 0,
   boatCount: 0,
   boatPassengerCount: 0,
@@ -168,6 +192,13 @@ const initialSnapshot: WorldSnapshot = {
     tideLabel: '漲潮',
     label: '晴朗',
   },
+  emergency: {
+    autoEventsEnabled: true,
+    activeIncidents: [],
+    activeDisaster: null,
+    resolvedCount: 0,
+    shakeIntensity: 0,
+  },
   ai: {
     config: {
       enabled: false,
@@ -196,6 +227,11 @@ export const useHudStore = create<HudState>((set, get) => ({
   fps: 60,
   activeTool: 'select',
   roadDrawMode: 'straight',
+  bridgeHeightOffset: 0,
+  roadSuggestions: [],
+  highlightedSuggestionId: null,
+  choosingRoadSuggestion: false,
+  roadSuggestionReason: '',
   zoneBrushMode: 'paint',
   zoneBrushSize: 'md',
   terraformBrushSize: 'md',
@@ -221,6 +257,11 @@ export const useHudStore = create<HudState>((set, get) => ({
         activeTool,
         snapshot,
         roadDrawMode,
+        bridgeHeightOffset,
+        roadSuggestions,
+        highlightedSuggestionId,
+        choosingRoadSuggestion,
+        roadSuggestionReason,
         zoneBrushMode,
         zoneBrushSize,
         terraformBrushSize,
@@ -237,6 +278,11 @@ export const useHudStore = create<HudState>((set, get) => ({
           activeTool,
           snapshot,
           roadDrawMode,
+          bridgeHeightOffset,
+          roadSuggestions,
+          highlightedSuggestionId,
+          choosingRoadSuggestion,
+          roadSuggestionReason,
           zoneBrushMode,
           zoneBrushSize,
           terraformBrushSize,
@@ -315,6 +361,51 @@ export const useHudStore = create<HudState>((set, get) => ({
     get().engine?.setRoadDrawMode(mode);
   },
 
+  setBridgeHeightOffset: (offset) => {
+    set({ bridgeHeightOffset: offset });
+    get().engine?.setBridgeHeightOffset(offset);
+  },
+
+  hoverRoadSuggestion: (id) => {
+    get().engine?.hoverRoadSuggestion(id);
+  },
+
+  applyRoadSuggestion: (id) => {
+    get().engine?.applyRoadSuggestion(id);
+  },
+
+  cancelRoadSuggestions: () => {
+    get().engine?.cancelRoadSuggestions();
+  },
+
+  setSelectedBridgeHeight: (offset) => {
+    get().engine?.setSelectedBridgeHeight(offset);
+  },
+
+  toggleTunnelXray: () => {
+    get().engine?.toggleTunnelXray();
+  },
+
+  demolishSelectedRoad: () => {
+    get().engine?.demolishSelectedRoad();
+  },
+
+  triggerIncident: (kind) => {
+    get().engine?.triggerIncident(kind);
+  },
+
+  triggerDisaster: (kind) => {
+    get().engine?.triggerDisaster(kind);
+  },
+
+  setAutoEventsEnabled: (enabled) => {
+    get().engine?.setAutoEventsEnabled(enabled);
+  },
+
+  focusCameraAt: (x, z) => {
+    get().engine?.focusCameraAt(x, z);
+  },
+
   setZoneBrushMode: (mode) => {
     set({ zoneBrushMode: mode });
     get().engine?.setZoneBrushMode(mode);
@@ -359,24 +450,28 @@ export const useHudStore = create<HudState>((set, get) => ({
   toggleBudgetPanel: () => {
     set((s) => ({
       budgetOpen: !s.budgetOpen,
-      aiPanelOpen: !s.budgetOpen ? false : s.aiPanelOpen,
       cheatPanelOpen: !s.budgetOpen ? false : s.cheatPanelOpen,
     }));
   },
 
   toggleAIPanel: () => {
-    set((s) => ({
-      aiPanelOpen: !s.aiPanelOpen,
-      budgetOpen: !s.aiPanelOpen ? false : s.budgetOpen,
-      cheatPanelOpen: !s.aiPanelOpen ? false : s.cheatPanelOpen,
-    }));
+    const state = get();
+    const nextEnabled = !state.snapshot.ai.config.enabled;
+    if (nextEnabled && state.snapshot.clock.speed === 0) {
+      state.engine?.setSpeed(1);
+    }
+    state.engine?.setAIConfig({ enabled: nextEnabled });
+    set({ aiPanelOpen: nextEnabled });
+  },
+
+  closeAIPanel: () => {
+    set({ aiPanelOpen: false });
   },
 
   toggleCheatPanel: () => {
     set((s) => ({
       cheatPanelOpen: !s.cheatPanelOpen,
       budgetOpen: !s.cheatPanelOpen ? false : s.budgetOpen,
-      aiPanelOpen: !s.cheatPanelOpen ? false : s.aiPanelOpen,
     }));
   },
 

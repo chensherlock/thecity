@@ -6,7 +6,6 @@ import {
   Compass,
   FolderOpen,
   Globe,
-  Layers,
   Loader2,
   MapPin,
   Maximize2,
@@ -25,21 +24,24 @@ import {
   searchRealCities,
 } from '../engine/RealWorldMapClient';
 import {
+  BIOME_LABELS,
   MAP_SIZE_OPTIONS,
   TERRAIN_PRESETS,
   generateRandomSeed,
+  inferBiomeFromLocation,
+  inferBiomeFromPreset,
   type MapSizeOption,
   type TerrainPreset,
 } from '../sim/TerrainData';
 import {
+  REAL_CITY_DEFAULT_SPAN_METERS,
   REAL_CITY_MAX_SPAN_METERS,
   REAL_CITY_MIN_SPAN_METERS,
   REAL_CITY_SPAN_OPTIONS,
   REAL_WORLD_CITY_PRESETS,
   type RealWorldCityPreset,
-  type RealWorldDataSource,
 } from '../sim/realworld/CityPresets';
-import type { RealCityMapData } from '../sim/realworld/OsmParser';
+import { formatSpanKm, type RealCityMapData } from '../sim/realworld/OsmParser';
 import type { RealCityImportSummary } from '../sim/realworld/RealCityBuilder';
 import { WorldMapPicker } from './WorldMapPicker';
 import { useHudStore } from './store';
@@ -51,43 +53,40 @@ interface TreasuryOption {
 }
 
 const TREASURY_OPTIONS: TreasuryOption[] = [
-  { label: '挑戰', subtitle: '精打細算起步', amount: 25000 },
-  { label: '標準', subtitle: '經典平衡開局', amount: 50000 },
-  { label: '充裕', subtitle: '輕鬆建設擴張', amount: 100000 },
+  { label: '挑戰', subtitle: '精打細算起步', amount: 50000 },
+  { label: '標準', subtitle: '經典平衡開局', amount: 100000 },
+  { label: '充裕', subtitle: '輕鬆建設擴張', amount: 250000 },
   { label: '沙盒', subtitle: '自由規劃大城', amount: 500000 },
 ];
 
-const DATA_SOURCE_OPTIONS: ReadonlyArray<{
-  id: RealWorldDataSource;
-  label: string;
-  subtitle: string;
-  shortLabel: string;
-  shortSubtitle: string;
-}> = [
-  {
-    id: 'osm_aws',
-    label: 'OSM + AWS Open Data',
-    subtitle: '真實地形高程 + 道路與建築現況',
-    shortLabel: 'OSM + AWS',
-    shortSubtitle: '地形 + 現況',
-  },
-  {
-    id: 'osm_only',
-    label: '僅 OpenStreetMap',
-    subtitle: '道路・水域・建築・公設現況',
-    shortLabel: '僅 OSM',
-    shortSubtitle: '道路與建築',
-  },
-  {
-    id: 'aws_dem_only',
-    label: '僅 AWS 高程地形',
-    subtitle: '只擷取 AWS Terrarium 真實地表',
-    shortLabel: '僅 AWS',
-    shortSubtitle: '純真實地表',
-  },
-];
-
 type StartTabMode = 'procedural' | 'realworld';
+
+const SLIDER_MAX = 1000;
+
+function spanToSlider(spanMeters: number): number {
+  const clamped = Math.max(
+    REAL_CITY_MIN_SPAN_METERS,
+    Math.min(REAL_CITY_MAX_SPAN_METERS, spanMeters),
+  );
+  const ratio =
+    Math.log(clamped / REAL_CITY_MIN_SPAN_METERS) /
+    Math.log(REAL_CITY_MAX_SPAN_METERS / REAL_CITY_MIN_SPAN_METERS);
+  return Math.round(ratio * SLIDER_MAX);
+}
+
+function sliderToSpan(sliderVal: number): number {
+  const t = Math.max(0, Math.min(1, sliderVal / SLIDER_MAX));
+  if (t <= 0) return REAL_CITY_MIN_SPAN_METERS;
+  if (t >= 1) return REAL_CITY_MAX_SPAN_METERS;
+  const raw =
+    REAL_CITY_MIN_SPAN_METERS *
+    Math.pow(REAL_CITY_MAX_SPAN_METERS / REAL_CITY_MIN_SPAN_METERS, t);
+  if (raw < 10_000) return Math.round(raw / 200) * 200;
+  if (raw < 100_000) return Math.round(raw / 1000) * 1000;
+  if (raw < 1_000_000) return Math.round(raw / 10_000) * 10_000;
+  if (raw < 10_000_000) return Math.round(raw / 100_000) * 100_000;
+  return Math.min(REAL_CITY_MAX_SPAN_METERS, Math.round(raw / 500_000) * 500_000);
+}
 
 interface FetchedRealCityEntry {
   key: string;
@@ -123,7 +122,7 @@ export function StartMenuModal() {
   const [mapSize, setMapSize] = useState<MapSizeOption>(
     (snapshot.mapSize === 240 || snapshot.mapSize === 440 ? snapshot.mapSize : 320) as MapSizeOption,
   );
-  const [startingTreasury, setStartingTreasury] = useState<number>(50000);
+  const [startingTreasury, setStartingTreasury] = useState<number>(100000);
   const [cityName, setCityName] = useState<string>(snapshot.cityName || '晨曦河谷');
   const [nameEdited, setNameEdited] = useState<boolean>(false);
 
@@ -139,9 +138,7 @@ export function StartMenuModal() {
   const [searching, setSearching] = useState<boolean>(false);
   const [searchResults, setSearchResults] = useState<RealWorldCityPreset[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [dataSource, setDataSource] = useState<RealWorldDataSource>('osm_aws');
-  const [spanMeters, setSpanMeters] = useState<number>(1800);
-  const [importCityState, setImportCityState] = useState<boolean>(true);
+  const [spanMeters, setSpanMeters] = useState<number>(REAL_CITY_DEFAULT_SPAN_METERS);
   const [fetchingMap, setFetchingMap] = useState<boolean>(false);
   const [fetchProgress, setFetchProgress] = useState<string>('');
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -152,8 +149,13 @@ export function StartMenuModal() {
   const searchAbortRef = useRef<AbortController | null>(null);
   const reverseAbortRef = useRef<AbortController | null>(null);
 
-  const currentRealKey = `${selectedRealCity.lat.toFixed(4)},${selectedRealCity.lon.toFixed(4)},${mapSize},${spanMeters},${dataSource}`;
+  const currentRealKey = `${selectedRealCity.lat.toFixed(4)},${selectedRealCity.lon.toFixed(4)},${mapSize},${spanMeters},aws_dem_only`;
   const isFetchedReady = fetchedEntry?.key === currentRealKey;
+  const proceduralBiome = inferBiomeFromPreset(terrainType);
+  const realBiome =
+    isFetchedReady && fetchedEntry?.summary?.biome
+      ? fetchedEntry.summary.biome
+      : inferBiomeFromLocation(selectedRealCity.lat, selectedRealCity.lon);
 
   useEffect(() => {
     if (startMenuOpen) {
@@ -185,6 +187,20 @@ export function StartMenuModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startMenuOpen]);
 
+  useEffect(() => {
+    if (!startMenuOpen || tabMode !== 'realworld') return;
+    if (fetchedEntry?.key === currentRealKey) return;
+    const timer = window.setTimeout(() => {
+      void runFetchRealCity(false);
+    }, 400);
+    return () => {
+      window.clearTimeout(timer);
+      fetchAbortRef.current?.abort();
+    };
+    // Auto-preview AWS 3D terrain & biome whenever selected location, span, or mapSize changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startMenuOpen, tabMode, currentRealKey]);
+
   if (!startMenuOpen) return null;
 
   const handleTabSwitch = (nextTab: StartTabMode) => {
@@ -207,7 +223,7 @@ export function StartMenuModal() {
           mapSize,
           startingTreasury,
           seed,
-          importCityState: dataSource !== 'aws_dem_only' && importCityState,
+          importCityState: false,
         });
       }
     }
@@ -260,7 +276,12 @@ export function StartMenuModal() {
     lat: number,
     lon: number,
     matchedPreset?: RealWorldCityPreset,
+    overrideSpanMeters?: number,
   ) => {
+    const nextSpan = overrideSpanMeters ?? spanMeters;
+    if (overrideSpanMeters !== undefined) {
+      setSpanMeters(overrideSpanMeters);
+    }
     if (matchedPreset) {
       handleSelectRealCity(matchedPreset, false);
       return;
@@ -270,16 +291,16 @@ export function StartMenuModal() {
     const ac = new AbortController();
     reverseAbortRef.current = ac;
 
-    const customId = `custom_${lat.toFixed(4)}_${lon.toFixed(4)}`;
+    const customId = `custom_${lat.toFixed(4)}_${lon.toFixed(4)}_${nextSpan}`;
     const fallbackLabel = `地圖選點 (${lat.toFixed(2)}, ${lon.toFixed(2)})`;
     setSelectedRealCity({
       id: customId,
       name: fallbackLabel,
       cityName: '地圖自訂位置',
-      country: 'OSM / AWS',
+      country: 'AWS Open Data',
       lat,
       lon,
-      spanMeters,
+      spanMeters: nextSpan,
       subtitle: `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
       fallbackTerrain: 'plains',
     });
@@ -305,6 +326,10 @@ export function StartMenuModal() {
         setCityName(geo.cityName);
       }
     });
+  };
+
+  const handleMapBoxSelect = (lat: number, lon: number, nextSpanMeters: number) => {
+    handleMapPickLocation(lat, lon, undefined, nextSpanMeters);
   };
 
   const handleSearchCity = async () => {
@@ -336,14 +361,14 @@ export function StartMenuModal() {
 
     setFetchingMap(true);
     setFetchError(null);
-    setFetchProgress('準備擷取真實城市圖資...');
+    setFetchProgress('準備擷取 AWS 地形高程...');
 
     try {
       const data = await fetchRealWorldCity(
         selectedRealCity,
         mapSize,
         spanMeters,
-        dataSource,
+        'aws_dem_only',
         (msg) => setFetchProgress(msg),
         ac.signal,
       );
@@ -353,7 +378,7 @@ export function StartMenuModal() {
         mapSize,
         startingTreasury,
         seed,
-        importCityState: dataSource !== 'aws_dem_only' && importCityState,
+        importCityState: false,
       };
 
       if (autoEnter) {
@@ -370,8 +395,10 @@ export function StartMenuModal() {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setFetchError(err instanceof Error ? err.message : '圖資載入失敗');
     } finally {
-      setFetchingMap(false);
-      setFetchProgress('');
+      if (fetchAbortRef.current === ac) {
+        setFetchingMap(false);
+        setFetchProgress('');
+      }
     }
   };
 
@@ -393,7 +420,7 @@ export function StartMenuModal() {
         mapSize,
         startingTreasury,
         seed,
-        importCityState: dataSource !== 'aws_dem_only' && importCityState,
+        importCityState: false,
       });
     } else {
       void runFetchRealCity(true);
@@ -444,16 +471,16 @@ export function StartMenuModal() {
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
-              <span>真實城市 (OSM / AWS)</span>
+              <span>真實地形 (AWS)</span>
             </button>
           </div>
 
           <div className="hidden rounded-xl border border-stone-700 bg-stone-800/80 px-2.5 py-1 text-right text-[11px] text-stone-300 sm:block">
-            <div className="text-[10px] text-stone-400">目前預覽</div>
+            <div className="text-[10px] text-stone-400">目前預覽 · 地貌</div>
             <div className="font-semibold text-amber-200">
               {tabMode === 'procedural'
-                ? `${activeTerrainLabel} · ${mapSize}m`
-                : `${selectedRealCity.cityName} · ${mapSize}m`}
+                ? `${activeTerrainLabel} · ${BIOME_LABELS[proceduralBiome]} · ${mapSize}m`
+                : `${selectedRealCity.cityName} · ${BIOME_LABELS[realBiome]} · ${mapSize}m`}
             </div>
           </div>
         </div>
@@ -478,6 +505,7 @@ export function StartMenuModal() {
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {TERRAIN_PRESETS.map((preset) => {
                     const active = terrainType === preset.id;
+                    const presetBiome = BIOME_LABELS[inferBiomeFromPreset(preset.id)];
                     return (
                       <button
                         key={preset.id}
@@ -490,11 +518,16 @@ export function StartMenuModal() {
                             : 'border-stone-700/80 bg-stone-800/70 hover:border-stone-500 hover:bg-stone-800'
                         }`}
                       >
-                        <div className="flex items-center gap-2">
-                          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-stone-900/80">
-                            {renderTerrainIcon(preset.id)}
+                        <div className="flex w-full items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-2">
+                            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-stone-900/80">
+                              {renderTerrainIcon(preset.id)}
+                            </div>
+                            <div className="text-xs font-bold text-white">{preset.label}</div>
                           </div>
-                          <div className="text-xs font-bold text-white">{preset.label}</div>
+                          <span className="rounded-md bg-stone-950/70 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                            {presetBiome}
+                          </span>
                         </div>
                         <div className="text-[11px] leading-snug text-stone-400">
                           {preset.subtitle}
@@ -706,7 +739,8 @@ export function StartMenuModal() {
                     presets={REAL_WORLD_CITY_PRESETS}
                     focusToken={mapFocusToken}
                     fillHeight
-                    onSelectLocation={handleMapPickLocation}
+                    onSelectLocation={(lat, lon, matched) => handleMapPickLocation(lat, lon, matched)}
+                    onSelectRegion={handleMapBoxSelect}
                   />
                 </div>
 
@@ -739,7 +773,7 @@ export function StartMenuModal() {
                     className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200"
                   >
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-                    <span className="truncate">圖資載入失敗：{fetchError}</span>
+                    <span className="truncate">AWS 高程載入失敗：{fetchError}</span>
                   </div>
                 ) : isFetchedReady && fetchedEntry ? (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-950/35 px-2.5 py-1.5 text-[11px] text-emerald-100">
@@ -749,26 +783,18 @@ export function StartMenuModal() {
                         {fetchedEntry.data.stats.sourcesUsed.join(' + ')}
                       </span>
                       <span className="truncate text-stone-300">
-                        · 路 {fetchedEntry.summary?.roadsBuilt ?? 0} · 樓 {fetchedEntry.summary?.buildingsSpawned ?? 0} · 設 {fetchedEntry.summary?.servicesPlaced ?? 0} · 人 {fetchedEntry.summary?.population ?? 0}
+                        · 取樣 {formatSpanKm(spanMeters)} × {formatSpanKm(spanMeters)}
                         {fetchedEntry.data.stats.demMinMeters !== null &&
                           ` · 海拔 ${fetchedEntry.data.stats.demMinMeters}~${fetchedEntry.data.stats.demMaxMeters}m`}
                       </span>
                     </div>
-                    {fetchedEntry.data.stats.warnings.length > 0 && (
-                      <span
-                        title={`提示：${fetchedEntry.data.stats.warnings.join('；')}`}
-                        className="shrink-0 rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
-                      >
-                        提示
-                      </span>
-                    )}
                   </div>
                 ) : (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-800 bg-stone-950/50 px-2.5 py-1.5 text-[10px] text-stone-400">
                     <span className="truncate font-mono text-stone-300">
                       {selectedRealCity.name} · {selectedRealCity.lat.toFixed(4)}, {selectedRealCity.lon.toFixed(4)}
                     </span>
-                    <span className="shrink-0">拖曳平移・滾輪縮放・點擊選取</span>
+                    <span className="shrink-0">左鍵框選範圍・右鍵平移・滾輪縮放</span>
                   </div>
                 )}
               </div>
@@ -798,55 +824,23 @@ export function StartMenuModal() {
                   />
                 </div>
 
-                {/* 1. Data Source */}
-                <div>
-                  <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-stone-300">
-                    <Layers className="h-3.5 w-3.5 text-sky-300" />
-                    <span>1. 圖資來源</span>
+                {/* Data Source & Auto-Determined Biome Banner */}
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px]">
+                  <div className="flex items-center gap-1.5 font-semibold text-sky-200">
+                    <Mountain className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                    <span>AWS Open Data</span>
                   </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {DATA_SOURCE_OPTIONS.map((opt) => {
-                      const active = dataSource === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setDataSource(opt.id)}
-                          title={`${opt.label} — ${opt.subtitle}`}
-                          className={`rounded-xl border px-2 py-1 text-left transition ${
-                            active
-                              ? 'border-sky-400 bg-sky-400/15'
-                              : 'border-stone-700/80 bg-stone-800/70 hover:border-stone-500'
-                          }`}
-                        >
-                          <div className="truncate text-[11px] font-bold text-white">
-                            {opt.shortLabel}
-                          </div>
-                          <div className="truncate text-[9px] text-stone-400">
-                            {opt.shortSubtitle}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <span className="rounded-md bg-sky-950/70 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                    地貌：{BIOME_LABELS[realBiome]}
+                  </span>
                 </div>
 
-                {/* 2. Real-World Sampling Span */}
+                {/* 1. Real-World Sampling Span (up to Earth max 40,075 km) */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-stone-300">
-                    <div className="flex items-center gap-1.5">
-                      <span>2. 真實取樣範圍</span>
-                      {spanMeters > 5500 && (
-                        <span
-                          title="大範圍模式自動聚焦主幹道、水系、分區與高樓地標，兼顧載入速度"
-                          className="rounded bg-sky-400/20 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300"
-                        >
-                          聚焦主幹
-                        </span>
-                      )}
-                    </div>
+                    <span>1. 取樣範圍</span>
                     <span className="font-mono text-sky-300">
-                      {(spanMeters / 1000).toFixed(1)} × {(spanMeters / 1000).toFixed(1)} km
+                      {formatSpanKm(spanMeters)} × {formatSpanKm(spanMeters)}
                     </span>
                   </div>
                   <div className="grid grid-cols-4 gap-1">
@@ -856,7 +850,10 @@ export function StartMenuModal() {
                         <button
                           key={opt.spanMeters}
                           type="button"
-                          onClick={() => setSpanMeters(opt.spanMeters)}
+                          onClick={() => {
+                            setSpanMeters(opt.spanMeters);
+                            setMapFocusToken((n) => n + 1);
+                          }}
                           className={`rounded-xl border px-1 py-1 text-center transition ${
                             active
                               ? 'border-sky-400 bg-sky-400/15'
@@ -870,37 +867,26 @@ export function StartMenuModal() {
                     })}
                   </div>
                   <div className="flex items-center gap-2 rounded-lg border border-stone-800 bg-stone-900/70 px-2 py-0.5">
-                    <span className="text-[10px] text-stone-400">1.2 km</span>
+                    <span className="shrink-0 text-[10px] text-stone-400">1.2 km</span>
                     <input
                       type="range"
-                      aria-label="真實城市取樣寬度"
-                      min={REAL_CITY_MIN_SPAN_METERS}
-                      max={REAL_CITY_MAX_SPAN_METERS}
-                      step={200}
-                      value={spanMeters}
-                      onChange={(e) => setSpanMeters(Number(e.target.value))}
+                      aria-label="真實地形取樣寬高"
+                      min={0}
+                      max={SLIDER_MAX}
+                      step={1}
+                      value={spanToSlider(spanMeters)}
+                      onChange={(e) => setSpanMeters(sliderToSpan(Number(e.target.value)))}
                       className="h-1.5 flex-1 cursor-pointer accent-sky-400"
                     />
-                    <span className="text-[10px] text-stone-400">10 km</span>
+                    <span className="shrink-0 text-[10px] text-stone-400">40,075 km</span>
                   </div>
-                  {dataSource !== 'aws_dem_only' && (
-                    <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-stone-700/80 bg-stone-800/60 px-2.5 py-1 text-[11px] text-stone-200">
-                      <input
-                        type="checkbox"
-                        checked={importCityState}
-                        onChange={(e) => setImportCityState(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-sky-400"
-                      />
-                      <span>同步匯入城市現況（道路・建築・設施）</span>
-                    </label>
-                  )}
                 </div>
 
-                {/* 3. Land Size */}
+                {/* 2. Land Size */}
                 <div>
                   <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-stone-300">
                     <Maximize2 className="h-3.5 w-3.5 text-sky-300" />
-                    <span>3. 土地面積</span>
+                    <span>2. 土地面積</span>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5">
                     {MAP_SIZE_OPTIONS.map((opt) => {
@@ -930,7 +916,7 @@ export function StartMenuModal() {
                   <div className="mb-1 flex items-center justify-between gap-1">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold text-stone-300">
                       <Coins className="h-3.5 w-3.5 text-emerald-300" />
-                      <span>4. 初始資金</span>
+                      <span>3. 初始資金</span>
                     </div>
                     <div className="flex items-center gap-1 rounded-lg border border-stone-700/80 bg-stone-800/70 px-2 py-0.5">
                       <label htmlFor="custom-treasury" className="text-[10px] text-stone-300">
@@ -1005,7 +991,7 @@ export function StartMenuModal() {
                 ) : (
                   <>
                     <Globe className="h-3.5 w-3.5 shrink-0" />
-                    <span>取得圖資並 3D 預覽</span>
+                    <span>重新擷取 AWS 3D 預覽</span>
                   </>
                 )}
               </button>
@@ -1030,8 +1016,8 @@ export function StartMenuModal() {
                 {tabMode === 'procedural'
                   ? '開始建造城市'
                   : isFetchedReady
-                    ? '進入真實城市'
-                    : '取得圖資並開始建設'}
+                    ? '進入真實地形'
+                    : '下載 AWS 地形並開始'}
               </span>
             </button>
           </div>

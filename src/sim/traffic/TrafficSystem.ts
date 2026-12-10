@@ -3,6 +3,7 @@ import { LaneGraph, sampleLaneAt, type DirectedLane } from '../road/LaneGraph';
 import type { RoadGraph } from '../road/RoadGraph';
 import { ROAD_SPECS, type Vec2 } from '../road/RoadTypes';
 import type { ServiceSystem } from '../services/ServiceSystem';
+import type { ServiceBuilding } from '../services/ServiceTypes';
 import type { ZoneSystem } from '../zoning/ZoneSystem';
 import type { Building } from '../zoning/ZoneTypes';
 import { findLanePath } from './Pathfinder';
@@ -28,8 +29,14 @@ export type TripPurpose =
   | 'freight'
   | 'visit'
   | 'service_patrol'
-  | 'public_transit';
-export type VehicleState = 'moving' | 'waiting_signal' | 'queued';
+  | 'public_transit'
+  | 'emergency';
+export type VehicleState =
+  | 'moving'
+  | 'waiting_signal'
+  | 'queued'
+  | 'flood_blocked'
+  | 'on_scene';
 
 export interface Vehicle {
   id: string;
@@ -44,6 +51,11 @@ export interface Vehicle {
   speed: number;
   maxSpeed: number;
   length: number;
+  passengers: number;
+  capacity: number;
+  emergencyIncidentId?: string;
+  emergencyTargetX?: number;
+  emergencyTargetZ?: number;
   state: VehicleState;
   stuckSeconds: number;
   ageSeconds: number;
@@ -87,9 +99,18 @@ export class TrafficSystem {
   public readonly vehicles = new Map<string, Vehicle>();
   public readonly signals = new Map<string, IntersectionSignal>();
   public completedTrips = 0;
+  public totalPassengersCarried = 0;
 
   private nextVehicleSeq = 1;
   private spawnSeed = 9173;
+
+  public getActivePassengers(): number {
+    let total = 0;
+    for (const v of this.vehicles.values()) {
+      total += v.passengers;
+    }
+    return total;
+  }
 
   private rand(): number {
     this.spawnSeed = (this.spawnSeed * 1664525 + 1013904223) >>> 0;
@@ -332,7 +353,7 @@ export class TrafficSystem {
               ? 3.1
               : segType === 'road_bridge'
                 ? 2.85
-                : segType === 'road_tunnel'
+                : segType === 'road_tunnel' || segType === 'road_mountain_tunnel'
                   ? 1.45
                   : 1.25;
         const sidewalkCenter = spec.asphaltWidth * 0.5 + spec.sidewalkWidth * 0.55;
@@ -382,9 +403,18 @@ export class TrafficSystem {
     zones: ZoneSystem,
     services?: ServiceSystem,
     terrain?: TerrainData,
+    floodedSegments?: ReadonlyMap<string, { depth: number; reason: string }>,
+    accidentSegments?: ReadonlySet<string>,
   ): void {
     if (this.laneGraph.builtRoadVersion !== roads.version) {
       this.syncWithRoads(roads, terrain);
+    }
+
+    const blockedSet = new Set<string>();
+    if (floodedSegments) {
+      for (const segId of floodedSegments.keys()) {
+        blockedSet.add(segId);
+      }
     }
 
     // 1) Update intersection signal timers (with actuated green demand yield)
@@ -435,16 +465,13 @@ export class TrafficSystem {
 
     // 2) Spawn citizen, freight, public transit & civic service patrol trips periodically
     if (tickCount % 5 === 0) {
-      this.spawnTrips(zones, services);
+      this.spawnTrips(zones, services, blockedSet);
     }
     if (services && tickCount % 18 === 0) {
-      this.spawnServicePatrols(zones, services);
+      this.spawnServicePatrols(zones, services, blockedSet);
     }
-    if (services && tickCount % 15 === 0) {
-      this.spawnBuses(zones, services);
-    }
-    if (tickCount % 16 === 0) {
-      this.spawnMetroTrains(roads, services);
+    if (services && tickCount % 14 === 0) {
+      this.spawnBuses(zones, services, blockedSet);
     }
 
     // 3) Bucket vehicles by current lane, sorted ascending by distOnLane
@@ -490,9 +517,24 @@ export class TrafficSystem {
       const bucket = laneBuckets.get(currLane.id) ?? [];
       const idxInBucket = bucket.indexOf(v);
 
+      const isEmergency = Boolean(v.emergencyIncidentId);
+      if (isEmergency && v.state === 'on_scene') {
+        v.speed = 0;
+        v.ageSeconds += dt;
+        continue;
+      }
+
+      if (!isEmergency && currLane.segmentId && blockedSet.has(currLane.segmentId)) {
+        v.speed = Math.max(0, v.speed - 16 * dt);
+        v.state = 'flood_blocked';
+        v.ageSeconds += dt;
+        continue;
+      }
+
       let gap = 60;
       let leadSpeed = currLane.speedLimit;
       let blockedBySignal = false;
+      let blockedByFlood = false;
       let queuedAtSignal = false;
 
       // Lead vehicle on same lane
@@ -524,8 +566,39 @@ export class TrafficSystem {
         }
       }
 
+      // Flood barrier ahead: do not enter flooded roads or flooded underground tunnels
+      if (!isEmergency) {
+        const remainingOnCurr = currLane.length - v.distOnLane;
+        const nextLaneId = v.route[v.routeIndex + 1];
+        const nextLane = nextLaneId ? this.laneGraph.lanes.get(nextLaneId) : undefined;
+        const lookAheadId = v.route[v.routeIndex + 2];
+        const lookAheadLane = lookAheadId ? this.laneGraph.lanes.get(lookAheadId) : undefined;
+        const nextBlocked = Boolean(
+          (nextLane?.segmentId && blockedSet.has(nextLane.segmentId)) ||
+            (lookAheadLane?.segmentId &&
+              nextLane?.kind === 'connector' &&
+              blockedSet.has(lookAheadLane.segmentId)),
+        );
+        if (nextBlocked && remainingOnCurr < 18) {
+          const stopGap = remainingOnCurr - v.length * 0.5 - 1.0;
+          if (stopGap < gap) {
+            gap = stopGap;
+            leadSpeed = 0;
+            blockedByFlood = true;
+          }
+        }
+      }
+
+      // Accident slowdown on active crash segments
+      const onAccidentSeg = Boolean(
+        !isEmergency && currLane.segmentId && accidentSegments?.has(currLane.segmentId),
+      );
+      if (onAccidentSeg) {
+        leadSpeed = Math.min(leadSpeed, 2.2);
+      }
+
       // Traffic signal check only when approaching an intersection on a segment lane
-      if (currLane.kind === 'segment' && currLane.toNodeId && currLane.segmentId) {
+      if (!isEmergency && currLane.kind === 'segment' && currLane.toNodeId && currLane.segmentId) {
         const sigState = this.getSignalState(currLane.toNodeId, currLane.segmentId);
         if (sigState !== 'green') {
           const distToStop = currLane.length - v.distOnLane;
@@ -662,7 +735,9 @@ export class TrafficSystem {
         continue;
       }
 
-      if (blockedBySignal && v.speed < 0.8) {
+      if (blockedByFlood && v.speed < 0.8) {
+        v.state = 'flood_blocked';
+      } else if (blockedBySignal && v.speed < 0.8) {
         v.state = 'waiting_signal';
       } else if (v.speed < 1.5) {
         v.state = 'queued';
@@ -693,10 +768,24 @@ export class TrafficSystem {
       }
 
       if (finished) {
+        if (v.emergencyIncidentId) {
+          v.routeIndex = Math.max(0, v.route.length - 1);
+          v.distOnLane = Math.max(0, activeLane.length - 0.5);
+          v.speed = 0;
+          v.state = 'on_scene';
+          const pose = this.sampleVehiclePose(v.route, v.routeIndex, activeLane, v.distOnLane, v.length);
+          v.x = pose.x;
+          v.y = pose.y;
+          v.z = pose.z;
+          v.angle = pose.angle;
+          v.pitch = pose.pitch;
+          continue;
+        }
         this.completedTrips += 1;
+        this.totalPassengersCarried += v.passengers;
         let chained = false;
         if (activeLane.outgoing.length > 0) {
-          const chainedRoute = this.findContinuationRoute(activeLane);
+          const chainedRoute = this.findContinuationRoute(activeLane, blockedSet);
           if (chainedRoute && chainedRoute.length > 0) {
             const firstNext = this.laneGraph.lanes.get(chainedRoute[0]);
             if (firstNext) {
@@ -704,6 +793,11 @@ export class TrafficSystem {
               v.routeIndex = 0;
               v.distOnLane = Math.min(lastOvershoot, firstNext.length * 0.5);
               v.ageSeconds = Math.max(1, Math.min(v.ageSeconds, 1));
+              if (v.kind === 'taxi') {
+                v.passengers = 1 + Math.floor(this.rand() * v.capacity);
+              } else if (v.kind === 'bus') {
+                v.passengers = 6 + Math.floor(this.rand() * Math.max(1, v.capacity - 5));
+              }
               activeLane = firstNext;
               chained = true;
             }
@@ -724,7 +818,11 @@ export class TrafficSystem {
     }
   }
 
-  private spawnTrips(zones: ZoneSystem, services?: ServiceSystem): void {
+  private spawnTrips(
+    zones: ZoneSystem,
+    services?: ServiceSystem,
+    blockedSet?: ReadonlySet<string>,
+  ): void {
     const buildingCount = zones.buildings.size;
     if (buildingCount < 2 || this.laneGraph.lanes.size === 0) return;
 
@@ -732,7 +830,6 @@ export class TrafficSystem {
     if (services) {
       for (const s of services.buildings.values()) {
         if (s.type === 'bus_stop') transitStops += 1;
-        else if (s.type === 'metro_station') transitStops += 2;
         else if (s.type === 'ferry_pier') transitStops += 1.5;
         else if (s.type === 'cable_car_station') transitStops += 1.5;
         else if (s.type === 'helipad') transitStops += 1;
@@ -782,6 +879,9 @@ export class TrafficSystem {
         }
       }
       if (!originLot || !destLot) continue;
+      if (blockedSet && (blockedSet.has(originLot.segmentId) || blockedSet.has(destLot.segmentId))) {
+        continue;
+      }
 
       const startCandidates = this.laneGraph.lanesBySegment.get(originLot.segmentId);
       if (!startCandidates || startCandidates.length === 0) continue;
@@ -790,7 +890,13 @@ export class TrafficSystem {
       const startLane = this.laneGraph.lanes.get(startLaneId);
       if (!startLane || startLane.isMetro) continue;
 
-      const route = findLanePath(this.laneGraph, startLaneId, destLot.segmentId);
+      const route = findLanePath(
+        this.laneGraph,
+        startLaneId,
+        destLot.segmentId,
+        600,
+        blockedSet,
+      );
       if (!route || route.length === 0) continue;
 
       // Ensure clear spawn space near start of lane and avoid saturated gridlock
@@ -852,6 +958,8 @@ export class TrafficSystem {
       const initDist = Math.min(2.0, firstLane.length * 0.25);
       const pose = this.sampleVehiclePose(route, 0, firstLane, initDist, length);
       const id = `v_${this.nextVehicleSeq++}`;
+      const capacity = kind === 'taxi' ? 4 : 0;
+      const passengers = kind === 'taxi' ? 1 + Math.floor(this.rand() * 4) : 0;
 
       this.vehicles.set(id, {
         id,
@@ -866,6 +974,8 @@ export class TrafficSystem {
         speed: 4.5,
         maxSpeed,
         length,
+        passengers,
+        capacity,
         state: 'moving',
         stuckSeconds: 0,
         ageSeconds: 0,
@@ -883,11 +993,15 @@ export class TrafficSystem {
     }
   }
 
-  private findContinuationRoute(lastLane: DirectedLane): string[] | null {
+  private findContinuationRoute(
+    lastLane: DirectedLane,
+    blockedSet?: ReadonlySet<string>,
+  ): string[] | null {
     if (lastLane.outgoing.length === 0) return null;
     const candidateSegIds: string[] = [];
     for (const segId of this.laneGraph.segmentMidpoints.keys()) {
       if (segId === lastLane.segmentId) continue;
+      if (blockedSet && blockedSet.has(segId)) continue;
       const segLanes = this.laneGraph.lanesBySegment.get(segId);
       if (!segLanes || segLanes.length === 0) continue;
       const sample = this.laneGraph.lanes.get(segLanes[0]);
@@ -895,7 +1009,7 @@ export class TrafficSystem {
         candidateSegIds.push(segId);
       }
     }
-    if (candidateSegIds.length === 0 && lastLane.segmentId) {
+    if (candidateSegIds.length === 0 && lastLane.segmentId && !blockedSet?.has(lastLane.segmentId)) {
       candidateSegIds.push(lastLane.segmentId);
     }
     if (candidateSegIds.length === 0) return null;
@@ -904,10 +1018,12 @@ export class TrafficSystem {
     const startOffset = Math.floor(this.rand() * connCount);
     for (let c = 0; c < connCount; c++) {
       const startConnId = lastLane.outgoing[(startOffset + c) % connCount];
+      const conn = this.laneGraph.lanes.get(startConnId);
+      if (conn?.segmentId && blockedSet?.has(conn.segmentId)) continue;
       const maxDest = Math.min(6, candidateSegIds.length);
       for (let i = 0; i < maxDest; i++) {
         const destSegId = candidateSegIds[Math.floor(this.rand() * candidateSegIds.length)];
-        const path = findLanePath(this.laneGraph, startConnId, destSegId);
+        const path = findLanePath(this.laneGraph, startConnId, destSegId, 600, blockedSet);
         if (path && path.length > 0) {
           return path;
         }
@@ -918,7 +1034,7 @@ export class TrafficSystem {
     for (let c = 0; c < connCount; c++) {
       const startConnId = lastLane.outgoing[(startOffset + c) % connCount];
       const conn = this.laneGraph.lanes.get(startConnId);
-      if (!conn) continue;
+      if (!conn || (conn.segmentId && blockedSet?.has(conn.segmentId))) continue;
       if (conn.outgoing.length > 0 && this.laneGraph.lanes.has(conn.outgoing[0])) {
         return [startConnId, conn.outgoing[0]];
       }
@@ -963,7 +1079,11 @@ export class TrafficSystem {
     return null;
   }
 
-  private spawnServicePatrols(zones: ZoneSystem, services: ServiceSystem): void {
+  private spawnServicePatrols(
+    zones: ZoneSystem,
+    services: ServiceSystem,
+    blockedSet?: ReadonlySet<string>,
+  ): void {
     if (zones.buildings.size === 0 || this.laneGraph.lanes.size === 0) return;
 
     const stations = Array.from(services.buildings.values()).filter(
@@ -973,7 +1093,8 @@ export class TrafficSystem {
           s.type === 'clinic' ||
           s.type === 'hospital' ||
           s.type === 'incinerator') &&
-        s.nearestSegmentId !== null,
+        s.nearestSegmentId !== null &&
+        !blockedSet?.has(s.nearestSegmentId),
     );
     if (stations.length === 0) return;
 
@@ -981,7 +1102,7 @@ export class TrafficSystem {
     for (const station of stations) {
       let activeFromStation = 0;
       for (const v of this.vehicles.values()) {
-        if (v.originBuildingId === station.id) activeFromStation += 1;
+        if (v.originBuildingId === station.id && !v.emergencyIncidentId) activeFromStation += 1;
       }
       if (activeFromStation >= 2) continue;
 
@@ -990,10 +1111,10 @@ export class TrafficSystem {
 
       const destBuilding = buildings[Math.floor(this.rand() * buildings.length)];
       const destLot = zones.lots.get(destBuilding.lotId);
-      if (!destLot) continue;
+      if (!destLot || blockedSet?.has(destLot.segmentId)) continue;
 
       const startLaneId = startCandidates[Math.floor(this.rand() * startCandidates.length)];
-      const route = findLanePath(this.laneGraph, startLaneId, destLot.segmentId);
+      const route = findLanePath(this.laneGraph, startLaneId, destLot.segmentId, 600, blockedSet);
       if (!route || route.length === 0) continue;
 
       const firstLane = this.laneGraph.lanes.get(route[0]);
@@ -1033,6 +1154,8 @@ export class TrafficSystem {
         speed: 6.0,
         maxSpeed: kind === 'garbage_truck' ? 12.5 : 17.5,
         length: svcLen,
+        passengers: 0,
+        capacity: 0,
         state: 'moving',
         stuckSeconds: 0,
         ageSeconds: 0,
@@ -1050,10 +1173,14 @@ export class TrafficSystem {
     }
   }
 
-  private spawnBuses(zones: ZoneSystem, services: ServiceSystem): void {
+  private spawnBuses(
+    zones: ZoneSystem,
+    services: ServiceSystem,
+    blockedSet?: ReadonlySet<string>,
+  ): void {
     if (this.laneGraph.lanes.size === 0) return;
     const busStops = Array.from(services.buildings.values()).filter(
-      (s) => s.type === 'bus_stop' && s.nearestSegmentId !== null,
+      (s) => s.type === 'bus_stop' && s.nearestSegmentId !== null && !blockedSet?.has(s.nearestSegmentId),
     );
     if (busStops.length === 0) return;
 
@@ -1064,7 +1191,7 @@ export class TrafficSystem {
     const maxBuses = Math.min(20, busStops.length * 2);
     if (activeBuses >= maxBuses) return;
 
-    const lots = Array.from(zones.lots.values());
+    const lots = Array.from(zones.lots.values()).filter((l) => !blockedSet?.has(l.segmentId));
     for (const stop of busStops) {
       if (activeBuses >= maxBuses) break;
       const startCandidates = this.laneGraph.lanesBySegment.get(stop.nearestSegmentId!);
@@ -1082,7 +1209,7 @@ export class TrafficSystem {
       if (!destSegId) continue;
 
       const startLaneId = startCandidates[Math.floor(this.rand() * startCandidates.length)];
-      const route = findLanePath(this.laneGraph, startLaneId, destSegId);
+      const route = findLanePath(this.laneGraph, startLaneId, destSegId, 600, blockedSet);
       if (!route || route.length === 0) continue;
 
       const firstLane = this.laneGraph.lanes.get(route[0]);
@@ -1099,6 +1226,8 @@ export class TrafficSystem {
       const initDist = Math.min(2.5, firstLane.length * 0.25);
       const pose = this.sampleVehiclePose(route, 0, firstLane, initDist, 5.6);
       const id = `v_${this.nextVehicleSeq++}`;
+      const capacity = 45;
+      const passengers = 8 + Math.floor(this.rand() * 34);
       this.vehicles.set(id, {
         id,
         kind: 'bus',
@@ -1112,6 +1241,8 @@ export class TrafficSystem {
         speed: 5.0,
         maxSpeed: 13.5,
         length: 5.6,
+        passengers,
+        capacity,
         state: 'moving',
         stuckSeconds: 0,
         ageSeconds: 0,
@@ -1130,90 +1261,71 @@ export class TrafficSystem {
     }
   }
 
-  private spawnMetroTrains(roads: RoadGraph, services?: ServiceSystem): void {
-    const metroSegIds: string[] = [];
-    for (const seg of roads.segments.values()) {
-      if (seg.type === 'metro_track') metroSegIds.push(seg.id);
+  public dispatchEmergencyVehicle(
+    kind: 'fire_truck' | 'ambulance' | 'police_car',
+    station: ServiceBuilding,
+    targetSegId: string,
+    incidentId: string,
+    targetPos: Vec2,
+    roads: RoadGraph,
+  ): Vehicle | null {
+    if (this.laneGraph.lanes.size === 0) {
+      this.syncWithRoads(roads);
     }
-    if (metroSegIds.length === 0 || this.laneGraph.lanes.size === 0) return;
+    const startSegId = station.nearestSegmentId ?? roads.findSegmentNear({ x: station.x, z: station.z }, 32)?.id ?? null;
+    if (!startSegId) return null;
 
-    const stationSegIds: string[] = [];
-    if (services) {
-      for (const s of services.buildings.values()) {
-        if (s.type === 'metro_station' && s.nearestSegmentId) {
-          const seg = roads.segments.get(s.nearestSegmentId);
-          if (seg && seg.type === 'metro_track') {
-            stationSegIds.push(seg.id);
-          }
-        }
-      }
+    const startCandidates = this.laneGraph.lanesBySegment.get(startSegId);
+    if (!startCandidates || startCandidates.length === 0) return null;
+
+    let route: string[] | null = null;
+    for (const candLaneId of startCandidates) {
+      route = findLanePath(this.laneGraph, candLaneId, targetSegId, 900);
+      if (route && route.length > 0) break;
     }
+    if (!route || route.length === 0) return null;
 
-    let activeTrains = 0;
-    for (const v of this.vehicles.values()) {
-      if (v.kind === 'metro_train') activeTrains += 1;
-    }
-    const maxTrains = Math.min(12, Math.max(1, stationSegIds.length * 2, Math.floor(metroSegIds.length / 2)));
-    if (activeTrains >= maxTrains) return;
+    const firstLane = this.laneGraph.lanes.get(route[0]);
+    if (!firstLane) return null;
 
-    const pool = stationSegIds.length >= 2 ? stationSegIds : metroSegIds;
-    const attempts = Math.min(2, maxTrains - activeTrains);
-    for (let a = 0; a < attempts; a++) {
-      const originSegId = pool[Math.floor(this.rand() * pool.length)];
-      let destSegId = pool[Math.floor(this.rand() * pool.length)];
-      if (pool.length >= 2 && destSegId === originSegId) {
-        destSegId = pool[(pool.indexOf(originSegId) + 1) % pool.length];
-      }
-
-      const startCandidates = this.laneGraph.lanesBySegment.get(originSegId);
-      if (!startCandidates || startCandidates.length === 0) continue;
-
-      const startLaneId = startCandidates[Math.floor(this.rand() * startCandidates.length)];
-      const route = findLanePath(this.laneGraph, startLaneId, destSegId);
-      if (!route || route.length === 0) continue;
-
-      const firstLane = this.laneGraph.lanes.get(route[0]);
-      if (!firstLane) continue;
-      let spaceClear = true;
-      for (const existing of this.vehicles.values()) {
-        if (existing.route[existing.routeIndex] === firstLane.id && existing.distOnLane < 14.0) {
-          spaceClear = false;
-          break;
-        }
-      }
-      if (!spaceClear) continue;
-
-      const initDist = Math.min(3.0, firstLane.length * 0.25);
-      const pose = this.sampleVehiclePose(route, 0, firstLane, initDist, 11.5);
-      const id = `v_${this.nextVehicleSeq++}`;
-      this.vehicles.set(id, {
-        id,
-        kind: 'metro_train',
-        purpose: 'public_transit',
-        colorIndex: 0,
-        originBuildingId: originSegId,
-        destBuildingId: destSegId,
-        route,
-        routeIndex: 0,
-        distOnLane: initDist,
-        speed: 8.0,
-        maxSpeed: 28.0,
-        length: 11.5,
-        state: 'moving',
-        stuckSeconds: 0,
-        ageSeconds: 0,
-        x: pose.x,
-        y: pose.y,
-        z: pose.z,
-        angle: pose.angle,
-        pitch: pose.pitch,
-        prevX: pose.x,
-        prevY: pose.y,
-        prevZ: pose.z,
-        prevAngle: pose.angle,
-        prevPitch: pose.pitch,
-      });
-    }
+    const initDist = Math.min(2.0, firstLane.length * 0.25);
+    const length = kind === 'fire_truck' ? 4.4 : 3.6;
+    const pose = this.sampleVehiclePose(route, 0, firstLane, initDist, length);
+    const id = `v_${this.nextVehicleSeq++}`;
+    const vehicle: Vehicle = {
+      id,
+      kind,
+      purpose: 'emergency',
+      colorIndex: 0,
+      originBuildingId: station.id,
+      destBuildingId: targetSegId,
+      route,
+      routeIndex: 0,
+      distOnLane: initDist,
+      speed: 8.0,
+      maxSpeed: 21.5,
+      length,
+      passengers: 0,
+      capacity: 0,
+      emergencyIncidentId: incidentId,
+      emergencyTargetX: targetPos.x,
+      emergencyTargetZ: targetPos.z,
+      state: 'moving',
+      stuckSeconds: 0,
+      ageSeconds: 0,
+      x: pose.x,
+      y: pose.y,
+      z: pose.z,
+      angle: pose.angle,
+      pitch: pose.pitch,
+      prevX: pose.x,
+      prevY: pose.y,
+      prevZ: pose.z,
+      prevAngle: pose.angle,
+      prevPitch: pose.pitch,
+    };
+    this.vehicles.set(id, vehicle);
+    return vehicle;
   }
 
   public getSegmentCongestion(segmentId: string): number {
@@ -1258,6 +1370,7 @@ export class TrafficSystem {
   public clear(roads: RoadGraph, terrain?: TerrainData): void {
     this.vehicles.clear();
     this.completedTrips = 0;
+    this.totalPassengersCarried = 0;
     this.nextVehicleSeq = 1;
     this.syncWithRoads(roads, terrain);
   }

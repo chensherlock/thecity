@@ -1,4 +1,4 @@
-export type SimSpeed = 0 | 1 | 2 | 4;
+export type SimSpeed = 0 | 1 | 2 | 4 | 8 | 16;
 
 export interface SimClockSnapshot {
   tick: number;
@@ -65,12 +65,15 @@ export class SimClock {
     this.accumulator += clampedDelta * this.speed;
 
     let steps = 0;
-    const maxStepsPerFrame = 8;
+    const maxStepsPerFrame = Math.max(8, this.speed);
     while (this.accumulator >= SimClock.FIXED_DT && steps < maxStepsPerFrame) {
       this.accumulator -= SimClock.FIXED_DT;
       this.tickCount += 1;
       onTick(SimClock.FIXED_DT, this.tickCount);
       steps += 1;
+    }
+    if (steps === maxStepsPerFrame && this.accumulator > SimClock.FIXED_DT) {
+      this.accumulator = SimClock.FIXED_DT;
     }
     return steps;
   }

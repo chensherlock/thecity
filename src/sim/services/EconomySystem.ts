@@ -57,7 +57,9 @@ export class EconomySystem {
                   ? 1.6
                   : seg.type === 'road_tunnel'
                     ? 1.75
-                    : 1.85;
+                    : seg.type === 'road_mountain_tunnel'
+                      ? 1.9
+                      : 1.85;
       roadUpkeepFloat += seg.length * rate;
     }
     const roadUpkeep = Math.round(roadUpkeepFloat);

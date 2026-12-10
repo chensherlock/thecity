@@ -63,7 +63,7 @@ describe('WorldState serialization & reset', () => {
     world.resetCity();
     const snap = world.getSnapshot();
     expect(snap.cityName).toBe('晨曦河谷');
-    expect(snap.treasury).toBe(50000);
+    expect(snap.treasury).toBe(100000);
     expect(snap.roadCount).toBe(0);
     expect(snap.buildingCount).toBe(0);
     expect(snap.serviceCount).toBe(0);

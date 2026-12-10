@@ -10,6 +10,7 @@ export type RoadType =
   | 'road_elevated'
   | 'road_ramp'
   | 'road_tunnel'
+  | 'road_mountain_tunnel'
   | 'metro_track';
 export type RoadDrawMode = 'straight' | 'curve';
 
@@ -78,6 +79,15 @@ export const ROAD_SPECS: Record<RoadType, RoadSpec> = {
     costPerMeter: 72,
     speedLimit: 22,
   },
+  road_mountain_tunnel: {
+    label: '穿山隧道',
+    totalWidth: 8.6,
+    asphaltWidth: 6.4,
+    sidewalkWidth: 1.1,
+    lanesPerDir: 1,
+    costPerMeter: 84,
+    speedLimit: 24,
+  },
   metro_track: {
     label: '捷運軌道',
     totalWidth: 6.4,
@@ -103,6 +113,7 @@ export interface RoadSegment {
   control: Vec2;
   type: RoadType;
   length: number;
+  bridgeHeightOffset?: number;
 }
 
 export interface QuadCurve {

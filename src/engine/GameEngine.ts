@@ -17,6 +17,7 @@ import {
   type TerraformBrushSize,
 } from '../sim/TerrainData';
 import type { WeatherMode } from '../sim/WeatherSystem';
+import type { DisasterKind, IncidentKind } from '../sim/EmergencySystem';
 import type { AIConfig } from '../sim/ai/CityAIAgent';
 import type { RealCityMapData } from '../sim/realworld/OsmParser';
 import type {
@@ -26,10 +27,12 @@ import type {
 import { saveToSlot } from '../sim/SaveStorage';
 import type { SimSpeed } from '../sim/SimClock';
 import { evalQuadBezier } from '../sim/road/BezierMath';
+import { getSegmentBridgeClearance, isTunnelRoadType } from '../sim/road/RoadElevation';
+import type { RoadRouteSuggestion } from '../sim/road/RoadRoutePlanner';
 import { ROAD_SPECS, type RoadDrawMode, type Vec2 } from '../sim/road/RoadTypes';
 import { SERVICE_SPECS, type OverlayMode, type TaxRates } from '../sim/services/ServiceTypes';
 import type { AircraftKind, AircraftMission, AircraftPhase } from '../sim/traffic/AirTrafficSystem';
-import type { BoatKind } from '../sim/traffic/BoatSystem';
+import { BOAT_AIR_DRAFT, type BoatKind } from '../sim/traffic/BoatSystem';
 import type { TripPurpose, VehicleKind, VehicleState } from '../sim/traffic/TrafficSystem';
 import {
   getBuildingStyleName,
@@ -42,6 +45,7 @@ import { BoatRenderer } from './BoatRenderer';
 import { BuildingRenderer } from './BuildingRenderer';
 import { CableCarRenderer } from './CableCarRenderer';
 import { CameraController } from './CameraController';
+import { EmergencyRenderer } from './EmergencyRenderer';
 import { LightingRig, type DayNightMode } from './LightingRig';
 import { OverlayRenderer } from './OverlayRenderer';
 import { PedestrianRenderer } from './PedestrianRenderer';
@@ -63,6 +67,8 @@ export type InspectorData =
       vehicleLabel: string;
       purposeLabel: string;
       speedKmh: number;
+      passengers: number;
+      capacity: number;
       stateLabel: string;
       following: boolean;
     }
@@ -73,6 +79,7 @@ export type InspectorData =
       speedKnots: number;
       passengers: number;
       capacity: number;
+      blockedByBridge?: boolean;
       stateLabel: string;
       routeLabel?: string;
       completedTrips?: number;
@@ -130,6 +137,24 @@ export type InspectorData =
       cableLabel?: string;
       cableLines?: number;
       cableServed?: number;
+    }
+  | {
+      kind: 'road';
+      id: string;
+      roadLabel: string;
+      isTunnel: boolean;
+      isMountainTunnel: boolean;
+      isBridge: boolean;
+      lengthM: number;
+      vehiclesInside: number;
+      flooded: boolean;
+      floodReason: 'rain' | 'tide' | 'tunnel_flood' | null;
+      floodDepthCm: number;
+      xrayActive: boolean;
+      bridgeHeightOffset: number;
+      bridgeClearanceM: number | null;
+      passableBoats: Array<{ label: string; airDraft: number; passable: boolean }>;
+      refund: number;
     };
 
 export interface EngineTelemetry {
@@ -137,6 +162,11 @@ export interface EngineTelemetry {
   activeTool: ActiveTool;
   snapshot: WorldSnapshot;
   roadDrawMode: RoadDrawMode;
+  bridgeHeightOffset: number;
+  roadSuggestions: RoadRouteSuggestion[];
+  highlightedSuggestionId: string | null;
+  choosingRoadSuggestion: boolean;
+  roadSuggestionReason: string;
   zoneBrushMode: ZoneBrushMode;
   zoneBrushSize: ZoneBrushSize;
   terraformBrushSize: TerraformBrushSize;
@@ -175,12 +205,15 @@ const TRIP_PURPOSE_LABELS: Record<TripPurpose, string> = {
   visit: '鄰里拜訪',
   service_patrol: '公共服務巡邏',
   public_transit: '大眾運輸',
+  emergency: '緊急救援出勤',
 };
 
 const VEHICLE_STATE_LABELS: Record<VehicleState, string> = {
   moving: '行駛中',
   waiting_signal: '停等紅燈',
   queued: '緩行排隊',
+  flood_blocked: '積水受阻',
+  on_scene: '現場執勤中',
 };
 
 const BOAT_KIND_LABELS: Record<BoatKind, string> = {
@@ -239,6 +272,7 @@ export class GameEngine {
   private readonly cableCarRenderer: CableCarRenderer;
   private readonly utilityAlertRenderer: UtilityAlertRenderer;
   private readonly weatherRenderer: WeatherRenderer;
+  private readonly emergencyRenderer: EmergencyRenderer;
   private readonly sound = new SoundManager();
   private readonly toolController: ToolController;
   private readonly selectionRing: THREE.Mesh;
@@ -249,6 +283,7 @@ export class GameEngine {
   private hdrEnabled = true;
   private toolStatus: ToolStatus | null = null;
   private selection: SelectionTarget = null;
+  private tunnelXrayEnabled = false;
   private followCamera = false;
 
   private rafId: number | null = null;
@@ -336,6 +371,9 @@ export class GameEngine {
     this.weatherRenderer = new WeatherRenderer(this.world.terrain.halfSize);
     this.scene.add(this.weatherRenderer.group);
 
+    this.emergencyRenderer = new EmergencyRenderer();
+    this.scene.add(this.emergencyRenderer.group);
+
     this.hdrEnabled = this.loadHdrPref();
 
     const selRingGeo = new THREE.RingGeometry(0.82, 1.0, 32);
@@ -370,6 +408,13 @@ export class GameEngine {
       (target) => {
         this.selection = target;
         this.followCamera = false;
+        if (target?.kind === 'road') {
+          const seg = this.world.roads.segments.get(target.id);
+          this.tunnelXrayEnabled = Boolean(seg && isTunnelRoadType(seg.type));
+        } else {
+          this.tunnelXrayEnabled = false;
+        }
+        this.syncTunnelXrayVisuals();
         this.emitTelemetry();
       },
       () => {
@@ -465,8 +510,10 @@ export class GameEngine {
     this.cameraController.allowLeftDragPan = tool === 'select';
     if (tool !== 'select') {
       this.selection = null;
+      this.tunnelXrayEnabled = false;
       this.followCamera = false;
       this.selectionRing.visible = false;
+      this.syncTunnelXrayVisuals();
     }
     this.toolController.setActiveTool(tool);
     this.syncWorldRenderers();
@@ -476,6 +523,23 @@ export class GameEngine {
   public setRoadDrawMode(mode: RoadDrawMode): void {
     this.toolController.setRoadDrawMode(mode);
     this.emitTelemetry();
+  }
+
+  public setBridgeHeightOffset(offset: number): void {
+    this.toolController.setBridgeHeightOffset(offset);
+    this.emitTelemetry();
+  }
+
+  public hoverRoadSuggestion(id: string | null): void {
+    this.toolController.setHighlightedSuggestion(id);
+  }
+
+  public applyRoadSuggestion(id: string): void {
+    this.toolController.applyRoadSuggestion(id);
+  }
+
+  public cancelRoadSuggestions(): void {
+    this.toolController.cancelRoadSuggestions();
   }
 
   public setZoneBrushMode(mode: ZoneBrushMode): void {
@@ -581,8 +645,10 @@ export class GameEngine {
     this.cameraController.autoOrbit = active;
     if (active) {
       this.selection = null;
+      this.tunnelXrayEnabled = false;
       this.followCamera = false;
       this.selectionRing.visible = false;
+      this.syncTunnelXrayVisuals();
       this.setActiveTool('select', true);
       this.world.setSpeed(0);
     }
@@ -633,7 +699,7 @@ export class GameEngine {
   private clearNatureForWorldEntities(): void {
     for (const seg of this.world.roads.segments.values()) {
       const curve = this.world.roads.getSegmentCurve(seg);
-      if (seg.type === 'road_tunnel') {
+      if (isTunnelRoadType(seg.type)) {
         this.terrainRenderer.clearNatureAlongPoints(
           [curve.p0, curve.p2],
           ROAD_SPECS[seg.type].totalWidth * 0.5 + 4.0,
@@ -836,8 +902,10 @@ export class GameEngine {
 
   public clearSelection(): void {
     this.selection = null;
+    this.tunnelXrayEnabled = false;
     this.followCamera = false;
     this.selectionRing.visible = false;
+    this.syncTunnelXrayVisuals();
     this.emitTelemetry();
   }
 
@@ -883,6 +951,81 @@ export class GameEngine {
     }
   }
 
+  public setSelectedBridgeHeight(heightOffset: number): void {
+    if (this.selection?.kind !== 'road') return;
+    if (this.world.setBridgeHeight(this.selection.id, heightOffset)) {
+      this.sound.play('bridge_build');
+      this.syncWorldRenderers();
+      this.emitTelemetry();
+    }
+  }
+
+  public toggleTunnelXray(): void {
+    if (this.selection?.kind !== 'road') return;
+    const seg = this.world.roads.segments.get(this.selection.id);
+    if (!seg || !isTunnelRoadType(seg.type)) return;
+    this.tunnelXrayEnabled = !this.tunnelXrayEnabled;
+    this.sound.play('ui_click');
+    this.syncTunnelXrayVisuals();
+    this.emitTelemetry();
+  }
+
+  public demolishSelectedRoad(): void {
+    if (this.selection?.kind !== 'road') return;
+    if (this.world.bulldozeSegment(this.selection.id).ok) {
+      this.sound.play('bulldoze');
+      this.selection = null;
+      this.tunnelXrayEnabled = false;
+      this.selectionRing.visible = false;
+      this.syncTunnelXrayVisuals();
+      this.syncWorldRenderers();
+      this.emitTelemetry();
+    }
+  }
+
+  public triggerIncident(kind: IncidentKind): void {
+    this.sound.play('ui_click');
+    this.world.triggerIncident(kind);
+    this.emitTelemetry();
+  }
+
+  public triggerDisaster(kind: DisasterKind): void {
+    this.sound.play('thunder');
+    this.world.triggerDisaster(kind);
+    this.emitTelemetry();
+  }
+
+  public setAutoEventsEnabled(enabled: boolean): void {
+    this.sound.play('ui_click');
+    this.world.setAutoEventsEnabled(enabled);
+    this.emitTelemetry();
+  }
+
+  public focusCameraAt(x: number, z: number): void {
+    this.followCamera = false;
+    this.cameraController.followTarget(x, this.world.terrain.getHeightAt(x, z), z);
+  }
+
+  private syncTunnelXrayVisuals(): void {
+    const seg =
+      this.selection?.kind === 'road'
+        ? this.world.roads.segments.get(this.selection.id)
+        : undefined;
+    const active = Boolean(this.tunnelXrayEnabled && seg && isTunnelRoadType(seg.type));
+    this.terrainRenderer.setTunnelXray(active);
+    if (active && seg) {
+      const tunnelDepth = this.world.surfaceWater.getTunnelDepth(seg.id);
+      this.roadMeshBuilder.setXrayTunnel(
+        seg.id,
+        tunnelDepth,
+        this.world.roads,
+        this.world.terrain,
+      );
+    } else {
+      this.roadMeshBuilder.setXrayTunnel(null, 0, this.world.roads, this.world.terrain);
+    }
+  }
+
   public getActiveTool(): ActiveTool {
     return this.activeTool;
   }
@@ -902,6 +1045,7 @@ export class GameEngine {
     this.zoneRenderer.sync(this.world.zones, isZoneTool);
     this.buildingRenderer.sync(this.world.zones);
     this.serviceRenderer.sync(this.world.services);
+    this.syncTunnelXrayVisuals();
   }
 
   private buildInspectorData(): InspectorData | null {
@@ -915,6 +1059,8 @@ export class GameEngine {
         vehicleLabel: VEHICLE_KIND_LABELS[v.kind],
         purposeLabel: TRIP_PURPOSE_LABELS[v.purpose],
         speedKmh: Math.round(v.speed * 3.6),
+        passengers: v.passengers,
+        capacity: v.capacity,
         stateLabel: VEHICLE_STATE_LABELS[v.state],
         following: this.followCamera,
       };
@@ -933,13 +1079,18 @@ export class GameEngine {
         kind: 'boat',
         id: b.id,
         boatLabel: BOAT_KIND_LABELS[b.kind],
-        speedKnots: b.state === 'boarding' ? 0 : Math.max(1, Math.round(b.speed * 1.94)),
+        speedKnots:
+          b.state === 'boarding' || b.blockedByBridge
+            ? 0
+            : Math.max(1, Math.round(b.speed * 1.94)),
         passengers: b.passengers,
         capacity: b.capacity,
-        stateLabel:
-          b.state === 'boarding'
+        blockedByBridge: b.blockedByBridge,
+        stateLabel: b.blockedByBridge
+          ? '橋梁淨高不足受阻'
+          : b.state === 'boarding'
             ? '靠岸上下客'
-            : b.kind === 'ferry'
+            : b.kind === 'ferry' || b.kind === 'cruise_ship'
               ? '載客航行中'
               : '水域巡航中',
         routeLabel,
@@ -1008,6 +1159,51 @@ export class GameEngine {
       };
     }
 
+    if (this.selection.kind === 'road') {
+      const seg = this.world.roads.segments.get(this.selection.id);
+      if (!seg) return null;
+      const spec = ROAD_SPECS[seg.type];
+      const isTunnel = isTunnelRoadType(seg.type);
+      const bridgeClearanceM = getSegmentBridgeClearance(
+        seg,
+        this.world.roads,
+        this.world.terrain,
+        this.world.weather.tideOffset,
+      );
+      const floodInfo = this.world.floodedSegments.get(seg.id);
+      const segLaneIds = new Set(this.world.traffic.laneGraph.lanesBySegment.get(seg.id) ?? []);
+      let vehiclesInside = 0;
+      for (const v of this.world.traffic.vehicles.values()) {
+        if (segLaneIds.has(v.route[v.routeIndex])) vehiclesInside += 1;
+      }
+      const passableBoats =
+        bridgeClearanceM !== null
+          ? (['ferry', 'cargo_ship', 'sailboat', 'cruise_ship'] as BoatKind[]).map((bk) => ({
+              label: BOAT_KIND_LABELS[bk],
+              airDraft: BOAT_AIR_DRAFT[bk],
+              passable: bridgeClearanceM >= BOAT_AIR_DRAFT[bk],
+            }))
+          : [];
+      return {
+        kind: 'road',
+        id: seg.id,
+        roadLabel: spec.label,
+        isTunnel,
+        isMountainTunnel: seg.type === 'road_mountain_tunnel',
+        isBridge: bridgeClearanceM !== null,
+        lengthM: Math.round(seg.length),
+        vehiclesInside,
+        flooded: Boolean(floodInfo),
+        floodReason: floodInfo?.reason ?? null,
+        floodDepthCm: floodInfo ? Math.round(floodInfo.depth * 100) : 0,
+        xrayActive: this.tunnelXrayEnabled && isTunnel,
+        bridgeHeightOffset: seg.bridgeHeightOffset ?? 0,
+        bridgeClearanceM,
+        passableBoats,
+        refund: Math.round(seg.length * spec.costPerMeter * 0.5),
+      };
+    }
+
     const b = this.world.zones.buildings.get(this.selection.id);
     if (!b) return null;
     const utilSt = this.world.services.buildingUtilityStatus.get(b.id);
@@ -1027,11 +1223,17 @@ export class GameEngine {
   }
 
   private buildTelemetry(): EngineTelemetry {
+    const sug = this.toolController.getRoadSuggestions();
     return {
       fps: this.currentFps,
       activeTool: this.activeTool,
       snapshot: this.world.getSnapshot(),
       roadDrawMode: this.toolController.getRoadDrawMode(),
+      bridgeHeightOffset: this.toolController.getBridgeHeightOffset(),
+      roadSuggestions: sug.suggestions,
+      highlightedSuggestionId: sug.highlightedId,
+      choosingRoadSuggestion: sug.choosing,
+      roadSuggestionReason: sug.reason,
       zoneBrushMode: this.toolController.getZoneBrushMode(),
       zoneBrushSize: this.toolController.getZoneBrushSize(),
       terraformBrushSize: this.toolController.getTerraformBrushSize(),
@@ -1113,6 +1315,7 @@ export class GameEngine {
     setCivicSnowLevel(weatherSnap.snowAccumulation);
     this.roadMeshBuilder.setNightFactor(nightFactor);
     this.roadMeshBuilder.setSnowAccumulation(weatherSnap.snowAccumulation);
+    this.roadMeshBuilder.setRainWetness(this.world.surfaceWater.wetness);
     this.weatherRenderer.update(
       rawDt,
       weatherSnap,
@@ -1131,6 +1334,7 @@ export class GameEngine {
     ];
     this.smokeRenderer.update(rawDt, smokeEmitters, clockSnap.speed);
     this.utilityAlertRenderer.update(this.elapsedSeconds, this.world.zones, this.world.services);
+    this.emergencyRenderer.update(this.elapsedSeconds, this.world.emergency, this.world.terrain);
     this.overlayRenderer.update(
       rawDt,
       this.world.roads,
@@ -1141,7 +1345,13 @@ export class GameEngine {
     );
 
     const alpha = this.world.clock.getAlpha();
-    this.trafficRenderer.update(this.world.traffic, this.world.terrain, alpha, nightFactor);
+    this.trafficRenderer.update(
+      this.world.traffic,
+      this.world.terrain,
+      alpha,
+      nightFactor,
+      this.elapsedSeconds,
+    );
     this.pedestrianRenderer.update(this.world.pedestrians, alpha);
     this.boatRenderer.update(
       this.world.boats,
@@ -1258,6 +1468,25 @@ export class GameEngine {
         this.selectionRing.scale.setScalar(4.2);
         this.selectionRing.visible = true;
       }
+    } else if (this.selection?.kind === 'road') {
+      const seg = this.world.roads.segments.get(this.selection.id);
+      if (!seg) {
+        this.selection = null;
+        this.tunnelXrayEnabled = false;
+        this.selectionRing.visible = false;
+        this.syncTunnelXrayVisuals();
+        this.emitTelemetry();
+      } else {
+        const curve = this.world.roads.getSegmentCurve(seg);
+        const mid = evalQuadBezier(curve.p0, curve.p1, curve.p2, 0.5);
+        const my = this.world.terrain.getHeightAt(mid.x, mid.z);
+        this.selectionRing.position.set(mid.x, my + 0.35, mid.z);
+        this.selectionRing.scale.setScalar(5.5);
+        this.selectionRing.visible = true;
+        if (this.tunnelXrayEnabled && isTunnelRoadType(seg.type)) {
+          this.syncTunnelXrayVisuals();
+        }
+      }
     } else {
       this.selectionRing.visible = false;
     }
@@ -1276,10 +1505,26 @@ export class GameEngine {
       oceanLight.skyColor,
       oceanLight.fogColor,
       oceanLight.fogDensity,
+      this.world.surfaceWater,
+      weatherSnap.rainIntensity,
     );
 
-    // 4) Render 3D scene
-    this.renderer.render(this.scene, this.cameraController.camera);
+    // 4) Render 3D scene (with optional earthquake tremor)
+    const shake = this.world.emergency.shakeIntensity;
+    if (shake > 0.01) {
+      const sx = Math.sin(this.elapsedSeconds * 58) * shake * 1.45;
+      const sy = Math.cos(this.elapsedSeconds * 47) * shake * 0.95;
+      const sz = Math.sin(this.elapsedSeconds * 63 + 1.3) * shake * 1.45;
+      this.cameraController.camera.position.x += sx;
+      this.cameraController.camera.position.y += sy;
+      this.cameraController.camera.position.z += sz;
+      this.renderer.render(this.scene, this.cameraController.camera);
+      this.cameraController.camera.position.x -= sx;
+      this.cameraController.camera.position.y -= sy;
+      this.cameraController.camera.position.z -= sz;
+    } else {
+      this.renderer.render(this.scene, this.cameraController.camera);
+    }
 
     // 5) FPS & throttled HUD sync (~5 Hz)
     this.frameCounter += 1;
@@ -1333,6 +1578,7 @@ export class GameEngine {
     this.cableCarRenderer.dispose();
     this.utilityAlertRenderer.dispose();
     this.weatherRenderer.dispose();
+    this.emergencyRenderer.dispose();
     this.smokeRenderer.dispose();
     this.overlayRenderer.dispose();
     this.serviceRenderer.dispose();

@@ -67,6 +67,17 @@ export interface RealCityMapData {
 }
 
 const EARTH_METERS_PER_DEG_LAT = 111_320;
+export const EARTH_EQUATORIAL_CIRCUMFERENCE_METERS = 40_075_017;
+
+/**
+ * Formats a real-world sampling span in kilometers with clean precision.
+ */
+export function formatSpanKm(spanMeters: number): string {
+  if (spanMeters < 10_000) {
+    return `${(spanMeters / 1000).toFixed(1)} km`;
+  }
+  return `${Math.round(spanMeters / 1000).toLocaleString()} km`;
+}
 
 export function computeBoundingBox(lat: number, lon: number, spanMeters: number): GeoBounds {
   const halfM = spanMeters * 0.5;
@@ -169,13 +180,114 @@ export function metersPerPixelAtLat(lat: number, zoom: number): number {
 }
 
 /**
+ * Computes a Web Mercator sampling window centered around (lat, lon) for a given span,
+ * clamping vertically so planetary-scale spans (up to 40,075 km) cover the full Mercator globe.
+ */
+export function computeMercatorSamplingWindow(
+  lat: number,
+  lon: number,
+  spanMeters: number,
+  zoom: number,
+): { n: number; centerTx: number; centerTy: number; spanTiles: number } {
+  const n = Math.pow(2, zoom);
+  const clampedSpan = Math.max(200, Math.min(EARTH_EQUATORIAL_CIRCUMFERENCE_METERS, spanMeters));
+  const rawCos = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  const globalBlend = Math.max(0, Math.min(1, (clampedSpan - 2_000_000) / 18_000_000));
+  const effectiveCos = rawCos * (1 - globalBlend) + globalBlend;
+  const spanTiles = Math.min(
+    n,
+    (clampedSpan / (EARTH_EQUATORIAL_CIRCUMFERENCE_METERS * effectiveCos)) * n,
+  );
+  const centerTf = latLonToTileFloat(lat, lon, zoom);
+  const halfSpan = spanTiles * 0.5;
+  const centerTy =
+    spanTiles >= n
+      ? n * 0.5
+      : Math.max(halfSpan, Math.min(n - halfSpan, centerTf.ty));
+  return { n, centerTx: centerTf.tx, centerTy, spanTiles };
+}
+
+/**
+ * Converts a dragged Web Mercator tile bounding box [tx0..tx1, ty0..ty1] at `zoom`
+ * back into the centered square real-world sampling location and spanMeters.
+ */
+export function computeSelectionFromTileBox(
+  tx0: number,
+  ty0: number,
+  tx1: number,
+  ty1: number,
+  zoom: number,
+  minSpanMeters = 1200,
+): { lat: number; lon: number; spanMeters: number } {
+  const n = Math.pow(2, zoom);
+  const clampedTy0 = Math.max(0, Math.min(n, ty0));
+  const clampedTy1 = Math.max(0, Math.min(n, ty1));
+  const midTx = (tx0 + tx1) * 0.5;
+  const midTy = (clampedTy0 + clampedTy1) * 0.5;
+  const center = tileFloatToLatLon(midTx, midTy, zoom);
+  const lat = Math.max(-80, Math.min(80, center.lat));
+
+  const spanTiles = Math.min(
+    n,
+    Math.max(Math.abs(tx1 - tx0), Math.abs(clampedTy1 - clampedTy0)),
+  );
+  const rawCos = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  let spanMeters = (spanTiles / n) * EARTH_EQUATORIAL_CIRCUMFERENCE_METERS * rawCos;
+  for (let iter = 0; iter < 3; iter++) {
+    const globalBlend = Math.max(0, Math.min(1, (spanMeters - 2_000_000) / 18_000_000));
+    const effectiveCos = rawCos * (1 - globalBlend) + globalBlend;
+    spanMeters = (spanTiles / n) * EARTH_EQUATORIAL_CIRCUMFERENCE_METERS * effectiveCos;
+  }
+
+  let rounded: number;
+  if (spanMeters < 10_000) {
+    rounded = Math.round(spanMeters / 200) * 200;
+  } else if (spanMeters < 100_000) {
+    rounded = Math.round(spanMeters / 1000) * 1000;
+  } else if (spanMeters < 1_000_000) {
+    rounded = Math.round(spanMeters / 10_000) * 10_000;
+  } else {
+    rounded = Math.round(spanMeters / 50_000) * 50_000;
+  }
+
+  return {
+    lat,
+    lon: center.lon,
+    spanMeters: Math.max(minSpanMeters, Math.min(EARTH_EQUATORIAL_CIRCUMFERENCE_METERS, rounded)),
+  };
+}
+
+/**
+ * Selects an AWS Terrarium DEM zoom level whose 256px tiles keep tile requests bounded (<= ~16)
+ * at every scale from 1.2 km neighborhoods up to the full 40,075 km Earth span.
+ */
+export function recommendedAwsDemZoom(lat: number, spanMeters: number): number {
+  const clampedSpan = Math.max(200, Math.min(EARTH_EQUATORIAL_CIRCUMFERENCE_METERS, spanMeters));
+  const rawCos = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const globalBlend = Math.max(0, Math.min(1, (clampedSpan - 2_000_000) / 18_000_000));
+  const effectiveCos = rawCos * (1 - globalBlend) + globalBlend;
+  const rawZoom = Math.round(Math.log2((156543.03392 * effectiveCos * 320) / clampedSpan));
+  return Math.max(1, Math.min(13, rawZoom));
+}
+
+/**
  * Picks a comfortable initial slippy-map zoom level for a given real-world span.
  */
 export function recommendedZoomForSpan(spanMeters: number): number {
   if (spanMeters <= 2200) return 13;
   if (spanMeters <= 4500) return 12;
   if (spanMeters <= 8000) return 11;
-  return 10;
+  if (spanMeters <= 16_000) return 10;
+  if (spanMeters <= 35_000) return 9;
+  if (spanMeters <= 75_000) return 8;
+  if (spanMeters <= 160_000) return 7;
+  if (spanMeters <= 350_000) return 6;
+  if (spanMeters <= 750_000) return 5;
+  if (spanMeters <= 1_600_000) return 4;
+  if (spanMeters <= 3_500_000) return 3;
+  if (spanMeters <= 8_000_000) return 2;
+  if (spanMeters <= 20_000_000) return 1;
+  return 0;
 }
 
 /**

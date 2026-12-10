@@ -1,4 +1,6 @@
 import {
+  Activity,
+  AlertTriangle,
   Bot,
   CableCar,
   Car,
@@ -14,7 +16,9 @@ import {
   Compass,
   Droplets,
   FastForward,
+  Flame,
   Footprints,
+  MapPin,
   Moon,
   Pause,
   Plane,
@@ -22,7 +26,9 @@ import {
   Rainbow,
   RefreshCw,
   Save,
+  ShieldAlert,
   Ship,
+  Siren,
   Smile,
   Snowflake,
   Sparkles,
@@ -30,6 +36,7 @@ import {
   SunMoon,
   ThermometerSun,
   Trash2,
+  Trees,
   Users,
   Volume2,
   VolumeX,
@@ -39,8 +46,9 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { DayNightMode } from '../engine/LightingRig';
+import type { DisasterKind, IncidentKind } from '../sim/EmergencySystem';
 import type { SimSpeed } from '../sim/SimClock';
-import { TERRAIN_PRESETS } from '../sim/TerrainData';
+import { BIOME_LABELS, TERRAIN_PRESETS } from '../sim/TerrainData';
 import { WEATHER_LABELS, type WeatherMode, type WeatherType } from '../sim/WeatherSystem';
 import { useHudStore } from './store';
 
@@ -88,12 +96,7 @@ function renderWeatherIcon(kind: WeatherType, className = 'h-3.5 w-3.5') {
   }
 }
 
-const SPEEDS: { value: SimSpeed; label: string }[] = [
-  { value: 0, label: '暫停' },
-  { value: 1, label: '1x' },
-  { value: 2, label: '2x' },
-  { value: 4, label: '4x' },
-];
+const SPEED_CYCLE: SimSpeed[] = [0, 1, 2, 4, 8, 16];
 
 export function TopBar() {
   const fps = useHudStore((s) => s.fps);
@@ -119,18 +122,30 @@ export function TopBar() {
   const toggleCheatPanel = useHudStore((s) => s.toggleCheatPanel);
   const toggleSaveModal = useHudStore((s) => s.toggleSaveModal);
   const resetCamera = useHudStore((s) => s.resetCamera);
+  const triggerIncident = useHudStore((s) => s.triggerIncident);
+  const triggerDisaster = useHudStore((s) => s.triggerDisaster);
+  const setAutoEventsEnabled = useHudStore((s) => s.setAutoEventsEnabled);
+  const focusCameraAt = useHudStore((s) => s.focusCameraAt);
   const [weatherMenuOpen, setWeatherMenuOpen] = useState(false);
+  const [eventMenuOpen, setEventMenuOpen] = useState(false);
   const weatherMenuRef = useRef<HTMLDivElement>(null);
+  const eventMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!weatherMenuOpen) return;
+    if (!weatherMenuOpen && !eventMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       if (weatherMenuRef.current && !weatherMenuRef.current.contains(e.target as Node)) {
         setWeatherMenuOpen(false);
       }
+      if (eventMenuRef.current && !eventMenuRef.current.contains(e.target as Node)) {
+        setEventMenuOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setWeatherMenuOpen(false);
+      if (e.key === 'Escape') {
+        setWeatherMenuOpen(false);
+        setEventMenuOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -138,7 +153,7 @@ export function TopBar() {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [weatherMenuOpen]);
+  }, [weatherMenuOpen, eventMenuOpen]);
 
   const cycleDayNight = () => {
     const next: DayNightMode =
@@ -153,7 +168,14 @@ export function TopBar() {
         ? '晝夜：鎖定白天（點擊切換夜景）'
         : '晝夜：夜景模式（點擊切換自動）';
 
-  const { clock, weather, demand, utilities, ai, cheat } = snapshot;
+  const { clock, weather, demand, utilities, ai, cheat, emergency } = snapshot;
+  const floodedTotal = snapshot.floodedRoadCount + snapshot.floodedTunnelCount;
+  const activeAlertCount = emergency.activeIncidents.length + (emergency.activeDisaster ? 1 : 0);
+  const currentSpeedIdx = SPEED_CYCLE.indexOf(clock.speed);
+  const nextSpeed = SPEED_CYCLE[(currentSpeedIdx + 1) % SPEED_CYCLE.length];
+  const cycleSpeed = () => {
+    setSpeed(nextSpeed);
+  };
 
   const activeWeatherKind = weather.mode === 'auto' ? weather.current : weather.mode;
   const snowText = weather.snowAccumulation > 0.05 ? ` · 積雪 ${Math.round(weather.snowAccumulation * 100)}%` : '';
@@ -164,22 +186,26 @@ export function TopBar() {
   const unlimitedMoney = cheat.enabled && cheat.unlimitedMoney;
   const terrainLabel =
     TERRAIN_PRESETS.find((t) => t.id === snapshot.terrainType)?.label ?? '河谷溪流';
+  const biomeLabel = BIOME_LABELS[snapshot.terrainBiome ?? 'temperate'];
+  const terrainSummary = snapshot.isRealWorld
+    ? `AWS · ${biomeLabel}`
+    : `${terrainLabel} · ${biomeLabel}`;
 
   return (
-    <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-start justify-between gap-3 p-3.5">
+    <header className="pointer-events-none relative z-30 flex shrink-0 flex-wrap items-start justify-between gap-2 p-2.5 xl:p-3">
       {/* Left: City Stats & RCI Demand */}
-      <div className="pointer-events-auto flex flex-wrap items-center gap-3 rounded-2xl border border-stone-200/70 bg-stone-900/78 px-4 py-2.5 text-stone-100 shadow-lg backdrop-blur-md">
-        <div className="pr-2 border-r border-stone-600/60">
+      <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-1.5 rounded-2xl border border-stone-200/70 bg-stone-900/78 px-2 py-1.5 text-stone-100 shadow-lg backdrop-blur-md 2xl:gap-x-3 2xl:px-3.5 2xl:py-2">
+        <div className="shrink-0 whitespace-nowrap pr-1.5 border-r border-stone-600/60 2xl:pr-2">
           <div className="text-[10px] font-medium tracking-wider text-amber-300/90 uppercase">
-            TheCity · {terrainLabel} · {snapshot.mapSize}m
+            TheCity · {terrainSummary} · {snapshot.mapSize}m
           </div>
           <div className="text-sm font-semibold tracking-tight text-white">
             {snapshot.cityName}
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-medium">
-          <div className="flex items-center gap-1.5" title="市民人口">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs font-medium 2xl:gap-x-3">
+          <div className="flex shrink-0 items-center gap-1 whitespace-nowrap" title="市民人口">
             <Users className="h-3.5 w-3.5 text-emerald-300" />
             <span className="tabular-nums">{snapshot.population.toLocaleString()}</span>
           </div>
@@ -188,7 +214,7 @@ export function TopBar() {
             type="button"
             onClick={toggleBudgetPanel}
             title="點擊開啟財政預算與稅率面板"
-            className={`flex items-center gap-1.5 rounded-lg px-2 py-1 transition ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 transition 2xl:px-2 ${
               budgetOpen ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/50' : 'hover:bg-stone-800'
             }`}
           >
@@ -207,34 +233,34 @@ export function TopBar() {
             )}
           </button>
 
-          <div className="flex items-center gap-1.5" title="市民滿意度">
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap" title="市民滿意度">
             <Smile className="h-3.5 w-3.5 text-sky-300" />
             <span className="tabular-nums">{snapshot.happiness}%</span>
           </div>
 
-          <div className="flex items-center gap-1.5" title="道路行駛車輛">
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap" title="道路行駛車輛">
             <Car className="h-3.5 w-3.5 text-rose-300" />
             <span className="tabular-nums">{snapshot.vehicleCount}</span>
           </div>
 
-          <div className="hidden items-center gap-1.5 sm:flex" title="人行道行人數量">
+          <div className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap 2xl:flex" title="人行道行人數量">
             <Footprints className="h-3.5 w-3.5 text-amber-200" />
             <span className="tabular-nums">{snapshot.pedestrianCount}</span>
           </div>
 
           <div
-            className="hidden items-center gap-1.5 sm:flex"
+            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap 2xl:flex"
             title={`水域航行船隻（搭載 ${snapshot.boatPassengerCount} 名乘客 · 海水潮汐：${weather.tideLabel}）`}
           >
             <Ship className="h-3.5 w-3.5 text-cyan-300" />
             <span className="tabular-nums">{snapshot.boatCount}</span>
-            <span className="rounded bg-cyan-500/15 px-1 text-[10px] text-cyan-200">
+            <span className="hidden whitespace-nowrap rounded bg-cyan-500/15 px-1 text-[10px] text-cyan-200 2xl:inline">
               {weather.tideLabel}
             </span>
           </div>
 
           <div
-            className="hidden items-center gap-1.5 sm:flex"
+            className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap 2xl:flex"
             title={`空中飛行器（載客 ${snapshot.airPassengerCount} 人）`}
           >
             <Plane className="h-3.5 w-3.5 text-indigo-300" />
@@ -243,7 +269,7 @@ export function TopBar() {
 
           {snapshot.cableCarCount > 0 && (
             <div
-              className="hidden items-center gap-1.5 sm:flex"
+              className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap 2xl:flex"
               title={`高空纜車車廂（載客 ${snapshot.cableCarPassengerCount} 人）`}
             >
               <CableCar className="h-3.5 w-3.5 text-rose-300" />
@@ -254,7 +280,7 @@ export function TopBar() {
           <button
             type="button"
             onClick={() => setOverlayMode(overlayMode === 'power' ? 'none' : 'power')}
-            className={`hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition sm:flex ${
+            className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] transition sm:flex ${
               overlayMode === 'power'
                 ? 'bg-amber-400 text-stone-950 font-semibold'
                 : powerOk
@@ -276,7 +302,7 @@ export function TopBar() {
           <button
             type="button"
             onClick={() => setOverlayMode(overlayMode === 'water' ? 'none' : 'water')}
-            className={`hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition sm:flex ${
+            className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] transition sm:flex ${
               overlayMode === 'water'
                 ? 'bg-sky-400 text-stone-950 font-semibold'
                 : waterOk
@@ -296,7 +322,7 @@ export function TopBar() {
           </button>
 
           <div
-            className={`hidden items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] sm:flex ${
+            className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] sm:flex ${
               wasteOk ? 'bg-teal-500/15 text-teal-300' : 'bg-rose-500/20 text-rose-300'
             }`}
             title={`垃圾處理 ${utilities.wasteProduced}/${utilities.wasteCapacity} t`}
@@ -304,11 +330,21 @@ export function TopBar() {
             <Trash2 className="h-3 w-3" />
             <span className="tabular-nums">{wasteOk ? '足' : '滿'}</span>
           </div>
+
+          {floodedTotal > 0 && (
+            <div
+              className="hidden shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md bg-rose-500/25 px-1 py-0.5 text-[10px] font-medium text-rose-200 ring-1 ring-rose-400/50 sm:flex"
+              title={`路面/隧道積水 ${snapshot.floodedRoadCount} 段 · 隧道淹水 ${snapshot.floodedTunnelCount} 段（車輛與行人無法通行，影響市民滿意度）`}
+            >
+              <Droplets className="h-3 w-3 text-cyan-300" />
+              <span className="tabular-nums">淹{floodedTotal}</span>
+            </div>
+          )}
         </div>
 
         {/* RCI Demand Mini Bars */}
         <div
-          className="ml-1 flex items-end gap-1 border-l border-stone-600/60 pl-3"
+          className="ml-0.5 flex shrink-0 items-end gap-1 border-l border-stone-600/60 pl-1.5 2xl:pl-2.5"
           title="RCI 需求（住 / 商 / 工）"
         >
           {[
@@ -330,44 +366,42 @@ export function TopBar() {
       </div>
 
       {/* Right: Clock, Speed Controls & FPS */}
-      <div className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-stone-200/70 bg-stone-900/78 px-3.5 py-2 text-stone-100 shadow-lg backdrop-blur-md">
-        <div className="pr-2.5 text-right border-r border-stone-600/60">
+      <div className="pointer-events-auto ml-auto flex max-w-full flex-wrap items-center gap-1 rounded-2xl border border-stone-200/70 bg-stone-900/78 px-2 py-1.5 text-stone-100 shadow-lg backdrop-blur-md 2xl:gap-2 2xl:px-3 2xl:py-2">
+        <div className="shrink-0 whitespace-nowrap pr-1.5 text-right border-r border-stone-600/60 2xl:pr-2">
           <div className="text-[11px] font-medium text-stone-300">{clock.formattedDate}</div>
           <div className="font-mono text-sm font-semibold tabular-nums text-amber-200">
             {clock.formattedTime}
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
-          {SPEEDS.map((s) => {
-            const active = clock.speed === s.value;
-            return (
-              <button
-                key={s.value}
-                type="button"
-                onClick={() => setSpeed(s.value)}
-                title={s.label}
-                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition ${
-                  active
-                    ? 'bg-amber-400 text-stone-950 shadow-sm'
-                    : 'bg-stone-800/80 text-stone-300 hover:bg-stone-700 hover:text-white'
-                }`}
-              >
-                {s.value === 0 && <Pause className="h-3.5 w-3.5" />}
-                {s.value === 1 && <Play className="h-3.5 w-3.5" />}
-                {s.value === 2 && <FastForward className="h-3.5 w-3.5" />}
-                {s.value === 4 && <Zap className="h-3.5 w-3.5" />}
-                {s.value > 1 && <span>{s.label}</span>}
-              </button>
-            );
-          })}
-        </div>
+        <button
+          type="button"
+          onClick={cycleSpeed}
+          title={
+            clock.speed === 0
+              ? '目前 0x（暫停，點擊切換 1x）'
+              : `目前 ${clock.speed}x（點擊切換 ${nextSpeed}x）`
+          }
+          className={`flex h-7 min-w-[3.25rem] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 font-mono text-xs font-semibold tabular-nums transition ${
+            clock.speed === 0
+              ? 'bg-stone-700/90 text-stone-200 ring-1 ring-stone-500/60 hover:bg-stone-600'
+              : clock.speed >= 8
+                ? 'bg-orange-400 text-stone-950 shadow-sm hover:bg-orange-300'
+                : 'bg-amber-400 text-stone-950 shadow-sm hover:bg-amber-300'
+          }`}
+        >
+          {clock.speed === 0 && <Pause className="h-3.5 w-3.5" />}
+          {clock.speed === 1 && <Play className="h-3.5 w-3.5" />}
+          {(clock.speed === 2 || clock.speed === 4) && <FastForward className="h-3.5 w-3.5" />}
+          {(clock.speed === 8 || clock.speed === 16) && <Zap className="h-3.5 w-3.5" />}
+          <span>{clock.speed}x</span>
+        </button>
 
         <button
           type="button"
           onClick={toggleAIPanel}
-          title="AI 市長代理設定"
-          className={`ml-1 flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition ${
+          title={ai.config.enabled ? 'AI 市長代理運作中（點擊停止代理）' : '點擊開啟 AI 市長代理並顯示選單'}
+          className={`flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition ${
             ai.config.enabled
               ? 'bg-emerald-400 text-stone-950 shadow-sm'
               : aiPanelOpen
@@ -376,14 +410,169 @@ export function TopBar() {
           }`}
         >
           <Bot className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">AI 代理</span>
+          <span className="hidden sm:inline">代理</span>
         </button>
+
+        <div ref={eventMenuRef} className="relative shrink-0">
+          <button
+            type="button"
+            onClick={() => setEventMenuOpen((open) => !open)}
+            title={
+              activeAlertCount > 0
+                ? `緊急事故與天災（進行中 ${activeAlertCount} 件 · 點擊開啟防災選單）`
+                : '緊急事故與天災演練選單（點擊觸發火災、車禍、犯罪或天然災害）'
+            }
+            aria-expanded={eventMenuOpen}
+            aria-haspopup="menu"
+            className={`flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition ${
+              activeAlertCount > 0
+                ? 'bg-rose-500 text-white shadow-sm ring-1 ring-rose-300/70'
+                : eventMenuOpen
+                  ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/60'
+                  : 'bg-stone-800/80 text-stone-300 hover:bg-stone-700 hover:text-white'
+            }`}
+          >
+            <Siren className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">防災</span>
+            {activeAlertCount > 0 && (
+              <span className="rounded bg-black/30 px-1 font-mono text-[10px] tabular-nums">
+                {activeAlertCount}
+              </span>
+            )}
+          </button>
+
+          {eventMenuOpen && (
+            <div
+              role="menu"
+              aria-label="防災與突發事件選單"
+              className="pointer-events-auto absolute right-0 top-full z-40 mt-2 w-[288px] rounded-2xl border border-stone-200/70 bg-stone-900/95 p-3 text-stone-100 shadow-2xl backdrop-blur-md"
+            >
+              <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-stone-200">
+                <span className="flex items-center gap-1.5">
+                  <Siren className="h-3.5 w-3.5 text-rose-400" />
+                  城市災害與勤務派遣
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAutoEventsEnabled(!emergency.autoEventsEnabled)}
+                  className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                    emergency.autoEventsEnabled
+                      ? 'bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-400/50'
+                      : 'bg-stone-800 text-stone-400 hover:text-white'
+                  }`}
+                >
+                  自動事件：{emergency.autoEventsEnabled ? '開' : '關'}
+                </button>
+              </div>
+
+              {emergency.activeDisaster && (
+                <div className="mb-2 flex items-center justify-between rounded-xl border border-rose-400/50 bg-rose-500/20 px-2.5 py-1.5 text-xs text-rose-100">
+                  <span className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
+                    天災：{emergency.activeDisaster.label}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    剩 {Math.ceil(emergency.activeDisaster.remainingSeconds)}s
+                  </span>
+                </div>
+              )}
+
+              {emergency.activeIncidents.length > 0 && (
+                <div className="mb-2 max-h-28 space-y-1 overflow-y-auto pr-0.5">
+                  {emergency.activeIncidents.map((inc) => (
+                    <button
+                      key={inc.id}
+                      type="button"
+                      onClick={() => {
+                        focusCameraAt(inc.x, inc.z);
+                        setEventMenuOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg bg-stone-800/90 px-2 py-1 text-left text-[11px] transition hover:bg-stone-700"
+                    >
+                      <span className="flex items-center gap-1.5 text-amber-200">
+                        <MapPin className="h-3 w-3 text-rose-400" />
+                        {inc.label}
+                      </span>
+                      <span className="text-[10px] text-stone-300">
+                        {inc.status === 'on_scene'
+                          ? '現場處理中'
+                          : inc.status === 'dispatched'
+                            ? '出勤趕赴中'
+                            : inc.kind === 'fire'
+                              ? '待命（需消防局）'
+                              : inc.kind === 'accident'
+                                ? '待命（需醫院/診所）'
+                                : '待命（需警察局）'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="mb-1 text-[10px] font-medium text-stone-400">緊急出勤演練</div>
+              <div className="mb-2 grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'fire', label: '火災', icon: Flame, cls: 'text-orange-300' },
+                    { id: 'accident', label: '車禍', icon: Car, cls: 'text-amber-300' },
+                    { id: 'crime', label: '犯罪', icon: ShieldAlert, cls: 'text-sky-300' },
+                  ] as Array<{ id: IncidentKind; label: string; icon: typeof Flame; cls: string }>
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => triggerIncident(item.id)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-stone-800/85 px-2 py-1.5 text-xs font-medium text-stone-200 transition hover:bg-stone-700 hover:text-white"
+                    >
+                      <Icon className={`h-3.5 w-3.5 ${item.cls}`} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mb-1 text-[10px] font-medium text-stone-400">觸發天然災害</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { id: 'earthquake', label: '城市地震', icon: Activity, cls: 'text-amber-300' },
+                    { id: 'typhoon', label: '颱風暴潮', icon: CloudLightning, cls: 'text-cyan-300' },
+                    { id: 'wildfire', label: '森林野火', icon: Trees, cls: 'text-rose-300' },
+                    { id: 'tornado', label: '極端龍捲風', icon: Wind, cls: 'text-slate-200' },
+                  ] as Array<{ id: DisasterKind; label: string; icon: typeof Wind; cls: string }>
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => triggerDisaster(item.id)}
+                      className="flex items-center gap-1.5 rounded-xl bg-stone-800/85 px-2.5 py-1.5 text-xs font-medium text-stone-200 transition hover:bg-rose-500/30 hover:text-white"
+                    >
+                      <Icon className={`h-3.5 w-3.5 ${item.cls}`} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-2 flex items-center justify-between border-t border-stone-700/70 pt-1.5 text-[10px] text-stone-400">
+                <span>累計已處理事件</span>
+                <span className="font-mono font-semibold text-emerald-300 tabular-nums">
+                  {emergency.resolvedCount} 件
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
           onClick={toggleCheatPanel}
           title="作弊模式（Cheat Mode）"
-          className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition ${
+          className={`flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition ${
             cheat.enabled
               ? 'bg-fuchsia-400 text-stone-950 shadow-sm'
               : cheatPanelOpen
@@ -392,14 +581,14 @@ export function TopBar() {
           }`}
         >
           <Sparkles className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">作弊</span>
+          <span className="hidden 2xl:inline">作弊</span>
         </button>
 
         <button
           type="button"
           onClick={cycleDayNight}
           title={dayNightTitle}
-          className={`ml-1 flex h-7 w-7 items-center justify-center rounded-lg transition ${
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
             dayNightMode === 'night'
               ? 'bg-indigo-500/35 text-indigo-200 ring-1 ring-indigo-400/60'
               : dayNightMode === 'day'
@@ -412,14 +601,14 @@ export function TopBar() {
           {dayNightMode === 'night' && <Moon className="h-4 w-4" />}
         </button>
 
-        <div ref={weatherMenuRef} className="relative">
+        <div ref={weatherMenuRef} className="relative shrink-0">
           <button
             type="button"
             onClick={() => setWeatherMenuOpen((open) => !open)}
             title={weatherTitle}
             aria-expanded={weatherMenuOpen}
             aria-haspopup="menu"
-            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition ${
+            className={`flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-semibold transition ${
               activeWeatherKind === 'storm' || activeWeatherKind === 'hail'
                 ? 'bg-violet-500/30 text-violet-200 ring-1 ring-violet-400/50'
                 : activeWeatherKind === 'rain' || activeWeatherKind === 'drizzle'
@@ -438,7 +627,7 @@ export function TopBar() {
             }`}
           >
             {renderWeatherIcon(activeWeatherKind)}
-            <span className="hidden lg:inline">
+            <span className="hidden 2xl:inline">
               {weather.mode === 'auto' ? `自動 · ${weather.label}` : weather.label}
             </span>
             <ChevronDown
@@ -519,7 +708,7 @@ export function TopBar() {
           type="button"
           onClick={toggleHdr}
           title={hdrEnabled ? 'HDR 高動態夜晚清晰增強：開啟（點擊關閉）' : 'HDR 高動態增強：關閉（點擊開啟）'}
-          className={`flex h-7 items-center rounded-lg px-2 font-mono text-[10px] font-bold tracking-wider transition ${
+          className={`flex h-7 shrink-0 items-center whitespace-nowrap rounded-lg px-2 font-mono text-[10px] font-bold tracking-wider transition ${
             hdrEnabled
               ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/60 hover:bg-amber-400/35'
               : 'bg-stone-800/80 text-stone-400 hover:bg-stone-700 hover:text-white'
@@ -528,7 +717,7 @@ export function TopBar() {
           HDR
         </button>
 
-        <div className="group relative flex items-center">
+        <div className="group relative flex shrink-0 items-center">
           <button
             type="button"
             onClick={toggleSoundMute}
@@ -574,7 +763,7 @@ export function TopBar() {
           type="button"
           onClick={toggleSaveModal}
           title="存檔與讀檔"
-          className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
             saveModalOpen
               ? 'bg-emerald-400 text-stone-950'
               : 'bg-stone-800/80 text-stone-300 hover:bg-stone-700 hover:text-white'
@@ -587,12 +776,12 @@ export function TopBar() {
           type="button"
           onClick={resetCamera}
           title="重設攝影機視角"
-          className="flex h-7 w-7 items-center justify-center rounded-lg bg-stone-800/80 text-stone-300 transition hover:bg-stone-700 hover:text-white"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-stone-800/80 text-stone-300 transition hover:bg-stone-700 hover:text-white"
         >
           <Compass className="h-4 w-4" />
         </button>
 
-        <div className="ml-1 rounded-md bg-stone-800/90 px-2 py-1 font-mono text-[11px] font-medium tabular-nums text-emerald-300">
+        <div className="shrink-0 whitespace-nowrap rounded-md bg-stone-800/90 px-2 py-1 font-mono text-[11px] font-medium tabular-nums text-emerald-300">
           {fps} FPS
         </div>
       </div>

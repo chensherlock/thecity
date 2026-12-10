@@ -10,14 +10,18 @@ import {
   evalQuadBezierTangent,
 } from '../sim/road/BezierMath';
 import {
+  BRIDGE_GIRDER_DEPTH,
   LANDMARK_BRIDGE_CLEARANCE,
   TUNNEL_PORTAL_APPROACH,
+  analyzeAutoRoadSpan,
+  computeAutoRoadDeckY,
   getGroundRoadDeckY,
   getNodeDeckY,
   getPreviewDeckY,
   getRoadDeckSampleY,
   getSegmentSampleY,
   isGroundRoadType,
+  isTunnelRoadType,
 } from '../sim/road/RoadElevation';
 import type { RoadGraph } from '../sim/road/RoadGraph';
 import { ROAD_SPECS, type RoadSegment, type RoadType, type Vec2 } from '../sim/road/RoadTypes';
@@ -47,6 +51,26 @@ function pushQuadUp(
 ): void {
   pushTriUp(out, a, b, c);
   pushTriUp(out, a, c, d);
+}
+
+function pushTriDown(out: number[], a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3): void {
+  const crossY = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+  if (crossY < 0) {
+    out.push(a.x, a.y, a.z, c.x, c.y, c.z, b.x, b.y, b.z);
+  } else {
+    out.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+  }
+}
+
+function pushQuadDown(
+  out: number[],
+  a: THREE.Vector3,
+  b: THREE.Vector3,
+  c: THREE.Vector3,
+  d: THREE.Vector3,
+): void {
+  pushTriDown(out, a, b, c);
+  pushTriDown(out, a, c, d);
 }
 
 /**
@@ -148,11 +172,22 @@ export function buildRibbonPreviewGeometry(
   roadType?: RoadType,
   startYOverride?: number,
   endYOverride?: number,
+  bridgeHeightOffset = 0,
 ): THREE.BufferGeometry {
   const approxLen = Math.hypot(p2.x - p0.x, p2.z - p0.z) + Math.hypot(p1.x - p0.x, p1.z - p0.z);
+  const chordLen = Math.hypot(p2.x - p0.x, p2.z - p0.z);
+  const previewLen = Math.max(approxLen * 0.5, chordLen);
   const steps = Math.max(10, Math.min(48, Math.ceil(approxLen / 2.2)));
   const halfW = width * 0.5;
   const verts: number[] = [];
+
+  const isAutoRoad =
+    (roadType === 'road_2lane' || roadType === 'road_4lane') &&
+    startYOverride !== undefined &&
+    endYOverride !== undefined;
+  const autoSpanInfo = isAutoRoad
+    ? analyzeAutoRoadSpan(p0, p1, p2, startYOverride, endYOverride, terrain)
+    : undefined;
 
   let prevL: THREE.Vector3 | null = null;
   let prevR: THREE.Vector3 | null = null;
@@ -170,19 +205,34 @@ export function buildRibbonPreviewGeometry(
     const rzPos = pt.z + rz * halfW;
 
     let centerY: number;
-    if (startYOverride !== undefined && endYOverride !== undefined && roadType !== 'road_tunnel') {
+    if (isAutoRoad && startYOverride !== undefined && endYOverride !== undefined) {
+      centerY =
+        computeAutoRoadDeckY(
+          p0,
+          p1,
+          p2,
+          previewLen,
+          t,
+          pt,
+          startYOverride,
+          endYOverride,
+          terrain,
+          autoSpanInfo,
+          bridgeHeightOffset,
+        ) + yOffset;
+    } else if (startYOverride !== undefined && endYOverride !== undefined && (!roadType || !isTunnelRoadType(roadType))) {
       const groundFloor = getGroundRoadDeckY(pt.x, pt.z, terrain);
       centerY = Math.max(groundFloor, startYOverride + (endYOverride - startYOverride) * smoothstep(t)) + yOffset;
-    } else if (roadType === 'road_tunnel') {
+    } else if (roadType === 'road_tunnel' || roadType === 'road_mountain_tunnel') {
       centerY = getGroundRoadDeckY(pt.x, pt.z, terrain) + yOffset;
     } else if (roadType === 'road_bridge') {
       const baseY = getGroundRoadDeckY(pt.x, pt.z, terrain);
       const archY = Math.max(
         terrain.getHeightAt(pt.x, pt.z) + 0.5,
-        terrain.waterLevel + LANDMARK_BRIDGE_CLEARANCE,
+        terrain.waterLevel + LANDMARK_BRIDGE_CLEARANCE + bridgeHeightOffset,
       );
       const archFactor = Math.sin(t * Math.PI);
-      centerY = baseY + Math.max(0, archY - baseY) * Math.pow(archFactor, 0.72) + yOffset;
+      centerY = baseY + Math.max(0, archY - baseY) * (archFactor * archFactor) + yOffset;
     } else {
       centerY = getPreviewDeckY(pt.x, pt.z, terrain, roadType) + yOffset;
     }
@@ -210,6 +260,8 @@ interface JunctionArm {
   aspRight: THREE.Vector3;
   asphaltHalfW: number;
   totalHalfW: number;
+  is4Lane: boolean;
+  isBridgeSpan: boolean;
 }
 
 /**
@@ -358,6 +410,14 @@ export class RoadMeshBuilder {
   private readonly cGrassBase = new THREE.Color(PALETTE.grassValley);
 
   private meshes: THREE.Object3D[] = [];
+  private currentSnow = 0;
+  private readonly xrayGroup = new THREE.Group();
+  private xrayKey = '';
+
+  constructor() {
+    this.xrayGroup.renderOrder = 6;
+    this.group.add(this.xrayGroup);
+  }
 
   public setNightFactor(nightFactor: number): void {
     this.lampBulbMat.emissiveIntensity = nightFactor > 0.05 ? nightFactor * 2.2 : 0;
@@ -365,9 +425,15 @@ export class RoadMeshBuilder {
 
   public setSnowAccumulation(snow: number): void {
     const s = Math.max(0, Math.min(1, snow));
+    this.currentSnow = s;
     this.sidewalkMat.color.copy(this.cSidewalkBase).lerp(this.cSnowSurface, s * 0.9);
     this.asphaltMat.color.copy(this.cAsphaltBase).lerp(this.cSnowAsphalt, s * 0.72);
     this.tunnelEarthMat.color.copy(this.cGrassBase).lerp(this.cSnowSurface, s * 0.88);
+  }
+
+  public setRainWetness(wetness: number): void {
+    const w = Math.max(0, Math.min(1, wetness)) * (1 - this.currentSnow);
+    this.asphaltMat.roughness = 0.9 - w * 0.48;
   }
 
   public sync(roads: RoadGraph, terrain: TerrainData): void {
@@ -412,19 +478,30 @@ export class RoadMeshBuilder {
       aspHalfW: number;
     }> = [];
 
-    // Precompute junction setback radius per node (tighter for 2-way transitions)
+    // Precompute junction setback radius per node (adaptive for 2-way straight vs curved joins)
     const nodeSetback = new Map<string, number>();
-    for (const [nodeId] of roads.nodes) {
+    for (const [nodeId, node] of roads.nodes) {
       const connected = roads.getConnectedSegments(nodeId);
       if (connected.length >= 2) {
         let maxHalf = 0;
         for (const seg of connected) {
           maxHalf = Math.max(maxHalf, ROAD_SPECS[seg.type].totalWidth * 0.5);
         }
-        const setback =
-          connected.length === 2
-            ? Math.max(2.4, Math.min(4.0, maxHalf * 0.62))
-            : maxHalf * 1.15;
+        let setback = maxHalf * 1.15;
+        if (connected.length === 2) {
+          const dirs = connected.map((seg) => {
+            const c = roads.getSegmentCurve(seg);
+            const atStart = seg.startNodeId === nodeId;
+            const tan = evalQuadBezierTangent(c.p0, c.p1, c.p2, atStart ? 0 : 1);
+            return atStart ? { x: tan.x, z: tan.z } : { x: -tan.x, z: -tan.z };
+          });
+          const dot = dirs[0].x * dirs[1].x + dirs[0].z * dirs[1].z;
+          const isNearlyStraight = dot < -0.96;
+          setback = isNearlyStraight
+            ? Math.max(1.8, Math.min(3.0, maxHalf * 0.45))
+            : Math.max(2.6, Math.min(5.0, maxHalf * 0.85));
+          void node;
+        }
         nodeSetback.set(nodeId, setback);
       } else {
         nodeSetback.set(nodeId, 0);
@@ -487,9 +564,13 @@ export class RoadMeshBuilder {
           arms[0],
           arms[1],
           isMetroHub,
+          terrain,
           sidewalkVerts,
           asphaltVerts,
           metroDeckVerts,
+          soffitVerts,
+          yellowVerts,
+          railVerts,
         );
       } else if (arms.length >= 3) {
         this.buildIntersectionHub(
@@ -498,9 +579,11 @@ export class RoadMeshBuilder {
           arms,
           isMetroHub,
           isPureElevatedHub,
+          terrain,
           sidewalkVerts,
           asphaltVerts,
           metroDeckVerts,
+          soffitVerts,
           whiteVerts,
         );
       }
@@ -535,8 +618,8 @@ export class RoadMeshBuilder {
     }
 
     if (pillarPositions.length > 0) {
-      const cap = new THREE.BoxGeometry(1.75, 0.25, 1.75);
-      cap.translate(0, 0.42, 0);
+      const cap = new THREE.BoxGeometry(1.75, 0.14, 1.75);
+      cap.translate(0, 0.43, 0);
       const col = new THREE.CylinderGeometry(0.62, 0.85, 1, 20);
       const pillarGeo = mergeGeometriesSimple([col, cap]);
       const inst = new THREE.InstancedMesh(pillarGeo, this.pillarMat, pillarPositions.length);
@@ -673,7 +756,8 @@ export class RoadMeshBuilder {
     const isElevated = seg.type === 'road_elevated';
     const isLandmarkBridge = seg.type === 'road_bridge';
     const isRamp = seg.type === 'road_ramp';
-    const isTunnel = seg.type === 'road_tunnel';
+    const isTunnel = isTunnelRoadType(seg.type);
+    const isMountainTunnel = seg.type === 'road_mountain_tunnel';
 
     const startSetback = Math.min(seg.length * 0.34, nodeSetback.get(seg.startNodeId) ?? 0);
     const endSetback = Math.min(seg.length * 0.34, nodeSetback.get(seg.endNodeId) ?? 0);
@@ -707,6 +791,8 @@ export class RoadMeshBuilder {
     let nextPillarDist = 8;
     let nextLampDist = 8;
     let lampSideToggle = 1;
+    let waterSamples = 0;
+    let anyElevatedSpan = false;
 
     for (let i = 0; i <= steps; i++) {
       const u = i / steps;
@@ -724,9 +810,15 @@ export class RoadMeshBuilder {
       const y = getRoadDeckSampleY(seg, t, pt, rx, rz, roads, terrain, totalHalfW);
       const aspY = y + 0.04;
       const groundH = terrain.getHeightAt(pt.x, pt.z);
+      if (groundH < terrain.waterLevel + 0.25) {
+        waterSamples += 1;
+      }
       const isWaterBridge = !isTunnel && (groundH < terrain.waterLevel + 0.25 || isLandmarkBridge);
       const isElevatedSpan =
-        !isTunnel && (isElevated || isMetro || isRamp || isLandmarkBridge || y - groundH > 1.5);
+        !isTunnel && (isElevated || isMetro || isRamp || isLandmarkBridge || y - groundH > 1.35);
+      if (isElevatedSpan) {
+        anyElevatedSpan = true;
+      }
 
       // Roadside cantilevered streetlamps (skip for metro tracks & tunnels)
       if (!isMetro && !isTunnel && accumDist >= nextLampDist && i > 0 && i < steps) {
@@ -766,7 +858,7 @@ export class RoadMeshBuilder {
           pillarPositions.push({
             x: pt.x,
             z: pt.z,
-            topY: y - (isElevated || isMetro || isLandmarkBridge || isRamp ? 0.55 : 0.15),
+            topY: y - 0.55,
             bottomY: groundH - 0.8,
           });
         }
@@ -794,7 +886,12 @@ export class RoadMeshBuilder {
       });
     }
 
-    if (isLandmarkBridge && seg.length >= 24) {
+    const hasAutoCableBridge =
+      !isTunnel &&
+      (seg.type === 'road_2lane' || seg.type === 'road_4lane') &&
+      seg.length >= 34 &&
+      waterSamples >= 2;
+    if ((isLandmarkBridge && seg.length >= 24) || hasAutoCableBridge) {
       const towerTs = seg.length >= 65 ? [0.32, 0.68] : [0.5];
       const halfSpan = seg.length >= 65 ? seg.length * 0.24 : seg.length * 0.38;
       const halfW = totalHalfW - 0.45;
@@ -841,22 +938,44 @@ export class RoadMeshBuilder {
       }
     }
 
-    const wallDepth = isElevated || isMetro || isLandmarkBridge || isRamp ? 1.35 : isTunnel ? 0.85 : 1.65;
+    const wallDepth =
+      isElevated || isMetro || isLandmarkBridge || isRamp || anyElevatedSpan || waterSamples > 0
+        ? BRIDGE_GIRDER_DEPTH
+        : isTunnel
+          ? 0.85
+          : 1.65;
     const portalDist = isTunnel ? Math.min(TUNNEL_PORTAL_APPROACH, trimmedLen * 0.22) : 0;
+
+    let mountainStartIdx = -1;
+    let mountainEndIdx = -1;
+    if (isMountainTunnel && frames.length >= 4) {
+      for (let i = 0; i < frames.length; i++) {
+        const f = frames[i];
+        if (f.y + 2.0 < terrain.getHeightAt(f.center.x, f.center.z)) {
+          if (mountainStartIdx === -1) mountainStartIdx = i;
+          mountainEndIdx = i;
+        }
+      }
+    }
 
     if (isTunnel && frames.length >= 4) {
       let startPortalIdx = 0;
       let endPortalIdx = frames.length - 1;
-      for (let i = 0; i < frames.length; i++) {
-        if (frames[i].dist >= portalDist) {
-          startPortalIdx = i;
-          break;
+      if (isMountainTunnel && mountainStartIdx !== -1 && mountainEndIdx > mountainStartIdx + 1) {
+        startPortalIdx = mountainStartIdx;
+        endPortalIdx = mountainEndIdx;
+      } else {
+        for (let i = 0; i < frames.length; i++) {
+          if (frames[i].dist >= portalDist) {
+            startPortalIdx = i;
+            break;
+          }
         }
-      }
-      for (let i = frames.length - 1; i >= 0; i--) {
-        if (frames[i].dist <= trimmedLen - portalDist) {
-          endPortalIdx = i;
-          break;
+        for (let i = frames.length - 1; i >= 0; i--) {
+          if (frames[i].dist <= trimmedLen - portalDist) {
+            endPortalIdx = i;
+            break;
+          }
         }
       }
       if (startPortalIdx < endPortalIdx) {
@@ -888,7 +1007,16 @@ export class RoadMeshBuilder {
       const b = frames[i + 1];
 
       // Sidewalk shoulders + outer girder skirt walls (skip underground buried bore middle)
-      const isOutsidePortal = !isTunnel || a.dist <= portalDist + 0.5 || b.dist >= trimmedLen - portalDist - 0.5;
+      const inMountainBore =
+        isMountainTunnel &&
+        mountainStartIdx !== -1 &&
+        i >= mountainStartIdx &&
+        i + 1 <= mountainEndIdx;
+      const isOutsidePortal =
+        !isTunnel ||
+        (isMountainTunnel && mountainStartIdx !== -1
+          ? !inMountainBore
+          : a.dist <= portalDist + 0.5 || b.dist >= trimmedLen - portalDist - 0.5);
       if (isOutsidePortal) {
         pushQuadUp(sidewalkVerts, a.sideL, a.aspL, b.aspL, b.sideL);
         pushQuadUp(sidewalkVerts, a.aspR, a.sideR, b.sideR, b.aspR);
@@ -897,7 +1025,7 @@ export class RoadMeshBuilder {
       }
 
       // Low graduated concrete curb wing walls on the flush surface approach (+Z outside portal)
-      if (isTunnel && portalDist > 0.5) {
+      if (isTunnel && !isMountainTunnel && portalDist > 0.5) {
         const midDist = (a.dist + b.dist) * 0.5;
         let approachFrac = -1;
         if (midDist < portalDist) {
@@ -932,10 +1060,13 @@ export class RoadMeshBuilder {
         }
       }
 
-      // Underground tunnel arch bore shell strictly when deeply beneath ground surface
-      const aUnderGround = a.y + 3.5 < terrain.getHeightAt(a.center.x, a.center.z);
-      const bUnderGround = b.y + 3.5 < terrain.getHeightAt(b.center.x, b.center.z);
-      if (isTunnel && a.dist >= portalDist + 2.0 && b.dist <= trimmedLen - portalDist - 2.0 && (aUnderGround || bUnderGround)) {
+      // Underground / mountain tunnel arch bore shell when beneath ground surface
+      const aUnderGround = a.y + (isMountainTunnel ? 2.0 : 3.5) < terrain.getHeightAt(a.center.x, a.center.z);
+      const bUnderGround = b.y + (isMountainTunnel ? 2.0 : 3.5) < terrain.getHeightAt(b.center.x, b.center.z);
+      const inBoreSpan = isMountainTunnel
+        ? inMountainBore || aUnderGround || bUnderGround
+        : a.dist >= portalDist + 2.0 && b.dist <= trimmedLen - portalDist - 2.0 && (aUnderGround || bUnderGround);
+      if (isTunnel && inBoreSpan) {
         const rX = aspHalfW + 0.35;
         const rY = 3.6;
         const archSegs = 10;
@@ -958,8 +1089,8 @@ export class RoadMeshBuilder {
         }
       }
 
-      // Underside soffit on elevated spans so camera tilt reveals a solid viaduct slab
-      if (a.isElevatedSpan || b.isElevatedSpan) {
+      // Underside soffit on elevated and water-bridge spans so camera tilt reveals a solid viaduct slab
+      if (a.isBridge || b.isBridge || a.isElevatedSpan || b.isElevatedSpan) {
         const uAL = new THREE.Vector3(a.sideL.x, a.sideL.y - wallDepth, a.sideL.z);
         const uAR = new THREE.Vector3(a.sideR.x, a.sideR.y - wallDepth, a.sideR.z);
         const uBL = new THREE.Vector3(b.sideL.x, b.sideL.y - wallDepth, b.sideL.z);
@@ -1074,7 +1205,7 @@ export class RoadMeshBuilder {
         }
 
         // Dashed white lane dividers for 2 lanes per direction
-        const dashPhase = a.dist % 4.4;
+        const dashPhase = ((a.dist + b.dist) * 0.5) % 4.4;
         if (dashPhase < 2.2) {
           for (const laneOffset of [-aspHalfW * 0.5, aspHalfW * 0.5]) {
             const w = 0.07;
@@ -1103,7 +1234,7 @@ export class RoadMeshBuilder {
         }
       } else {
         // 2-lane dashed yellow centerline
-        const dashPhase = a.dist % 4.0;
+        const dashPhase = ((a.dist + b.dist) * 0.5) % 4.0;
         if (dashPhase < 2.1) {
           const w = 0.08;
           const a1 = new THREE.Vector3(a.center.x - a.rx * w, markY, a.center.z - a.rz * w);
@@ -1116,6 +1247,8 @@ export class RoadMeshBuilder {
     }
 
     // Register trimmed end arms at both nodes for intersection / cap building
+    const is4Lane =
+      seg.type === 'road_4lane' || seg.type === 'road_elevated' || seg.type === 'road_bridge';
     const first = frames[0];
     armsByNode.get(seg.startNodeId)?.push({
       angle: Math.atan2(first.tz, first.tx),
@@ -1128,6 +1261,8 @@ export class RoadMeshBuilder {
       aspRight: first.aspR.clone(),
       asphaltHalfW: aspHalfW,
       totalHalfW,
+      is4Lane,
+      isBridgeSpan: first.isBridge || first.isElevatedSpan,
     });
 
     const last = frames[frames.length - 1];
@@ -1142,6 +1277,8 @@ export class RoadMeshBuilder {
       aspRight: last.aspL.clone(),
       asphaltHalfW: aspHalfW,
       totalHalfW,
+      is4Lane,
+      isBridgeSpan: last.isBridge || last.isElevatedSpan,
     });
   }
 
@@ -1389,61 +1526,201 @@ export class RoadMeshBuilder {
     }
   }
 
+  private clampedEdgeCtrl(
+    node: { x: number; z: number },
+    pA: THREE.Vector3,
+    inDirA: Vec2,
+    pB: THREE.Vector3,
+    inDirB: Vec2,
+    y: number,
+    maxRadius: number,
+  ): THREE.Vector3 {
+    const hit = intersectLines2D(
+      { x: pA.x, z: pA.z },
+      inDirA,
+      { x: pB.x, z: pB.z },
+      inDirB,
+      maxRadius * 2.2,
+    );
+    if (hit && Math.hypot(hit.x - node.x, hit.z - node.z) <= maxRadius) {
+      return new THREE.Vector3(hit.x, y, hit.z);
+    }
+    return new THREE.Vector3((pA.x + pB.x) * 0.5, y, (pA.z + pB.z) * 0.5);
+  }
+
   private buildTwoWayTransition(
     node: { x: number; z: number },
     baseY: number,
     armA: JunctionArm,
     armB: JunctionArm,
     isMetro: boolean,
+    terrain: TerrainData,
     sidewalkVerts: number[],
     asphaltVerts: number[],
     metroDeckVerts: number[],
+    soffitVerts: number[],
+    yellowVerts: number[],
+    railVerts: number[],
   ): void {
     const deckVerts = isMetro ? metroDeckVerts : asphaltVerts;
-    const ctrlSide0 = new THREE.Vector3(
-      node.x + ((armA.sideRight.x + armB.sideLeft.x) * 0.5 - node.x) * 0.85,
-      baseY,
-      node.z + ((armA.sideRight.z + armB.sideLeft.z) * 0.5 - node.z) * 0.85,
-    );
-    const ctrlAsp0 = new THREE.Vector3(ctrlSide0.x, baseY + 0.04, ctrlSide0.z);
+    const inDirA = { x: -armA.dirX, z: -armA.dirZ };
+    const inDirB = { x: -armB.dirX, z: -armB.dirZ };
+    const maxHalf = Math.max(armA.totalHalfW, armB.totalHalfW);
+    const maxRadius = maxHalf * 1.65;
 
-    const ctrlSide1 = new THREE.Vector3(
-      node.x + ((armA.sideLeft.x + armB.sideRight.x) * 0.5 - node.x) * 0.85,
-      baseY,
-      node.z + ((armA.sideLeft.z + armB.sideRight.z) * 0.5 - node.z) * 0.85,
+    const midSideY = (armA.sideLeft.y + armB.sideLeft.y) * 0.5;
+    const midAspY = (armA.aspLeft.y + armB.aspLeft.y) * 0.5;
+
+    const ctrlSide0 = this.clampedEdgeCtrl(
+      node,
+      armA.sideRight,
+      inDirA,
+      armB.sideLeft,
+      inDirB,
+      midSideY,
+      maxRadius,
     );
-    const ctrlAsp1 = new THREE.Vector3(ctrlSide1.x, baseY + 0.04, ctrlSide1.z);
+    const ctrlAsp0 = this.clampedEdgeCtrl(
+      node,
+      armA.aspRight,
+      inDirA,
+      armB.aspLeft,
+      inDirB,
+      midAspY,
+      maxRadius,
+    );
+
+    const ctrlSide1 = this.clampedEdgeCtrl(
+      node,
+      armA.sideLeft,
+      inDirA,
+      armB.sideRight,
+      inDirB,
+      midSideY,
+      maxRadius,
+    );
+    const ctrlAsp1 = this.clampedEdgeCtrl(
+      node,
+      armA.aspLeft,
+      inDirA,
+      armB.aspRight,
+      inDirB,
+      midAspY,
+      maxRadius,
+    );
+
+    const groundH = terrain.getHeightAt(node.x, node.z);
+    const isBridgeNode =
+      armA.isBridgeSpan ||
+      armB.isBridgeSpan ||
+      midSideY - groundH > 1.25 ||
+      groundH < terrain.waterLevel + 0.25;
+    const wallDepth = isBridgeNode ? 1.35 : 1.15;
+
+    const centerA = new THREE.Vector3(
+      (armA.aspLeft.x + armA.aspRight.x) * 0.5,
+      armA.aspLeft.y + 0.025,
+      (armA.aspLeft.z + armA.aspRight.z) * 0.5,
+    );
+    const centerB = new THREE.Vector3(
+      (armB.aspLeft.x + armB.aspRight.x) * 0.5,
+      armB.aspLeft.y + 0.025,
+      (armB.aspLeft.z + armB.aspRight.z) * 0.5,
+    );
+    const ctrlCenter = new THREE.Vector3(node.x, midAspY + 0.025, node.z);
 
     const steps = 8;
     let prevSL = armA.sideLeft;
     let prevAL = armA.aspLeft;
     let prevAR = armA.aspRight;
     let prevSR = armA.sideRight;
+    let prevC = centerA;
 
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
-      const curSL = evalQuadVec3(armA.sideLeft, ctrlSide1, armB.sideRight, t);
-      const curAL = evalQuadVec3(armA.aspLeft, ctrlAsp1, armB.aspRight, t);
-      const curAR = evalQuadVec3(armA.aspRight, ctrlAsp0, armB.aspLeft, t);
-      const curSR = evalQuadVec3(armA.sideRight, ctrlSide0, armB.sideLeft, t);
+      const curSL = i === steps ? armB.sideRight : evalQuadVec3(armA.sideLeft, ctrlSide1, armB.sideRight, t);
+      const curAL = i === steps ? armB.aspRight : evalQuadVec3(armA.aspLeft, ctrlAsp1, armB.aspRight, t);
+      const curAR = i === steps ? armB.aspLeft : evalQuadVec3(armA.aspRight, ctrlAsp0, armB.aspLeft, t);
+      const curSR = i === steps ? armB.sideLeft : evalQuadVec3(armA.sideRight, ctrlSide0, armB.sideLeft, t);
+      const curC = i === steps ? centerB : evalQuadVec3(centerA, ctrlCenter, centerB, t);
 
       pushQuadUp(sidewalkVerts, prevSL, prevAL, curAL, curSL);
       pushQuadUp(deckVerts, prevAL, prevAR, curAR, curAL);
       pushQuadUp(sidewalkVerts, prevAR, prevSR, curSR, curAR);
 
-      const nLx = (prevSL.x + curSL.x) * 0.5 - node.x;
-      const nLz = (prevSL.z + curSL.z) * 0.5 - node.z;
-      pushSideWall(sidewalkVerts, prevSL, curSL, nLx, nLz);
+      // Outward tangent normals for sidewalk skirts
+      const dxL = curSL.x - prevSL.x;
+      const dzL = curSL.z - prevSL.z;
+      const lenL = Math.hypot(dxL, dzL) || 1;
+      const outLx = -dzL / lenL;
+      const outLz = dxL / lenL;
+      pushSideWall(sidewalkVerts, prevSL, curSL, outLx, outLz, wallDepth);
 
-      const nRx = (prevSR.x + curSR.x) * 0.5 - node.x;
-      const nRz = (prevSR.z + curSR.z) * 0.5 - node.z;
-      pushSideWall(sidewalkVerts, prevSR, curSR, nRx, nRz);
+      const dxR = curSR.x - prevSR.x;
+      const dzR = curSR.z - prevSR.z;
+      const lenR = Math.hypot(dxR, dzR) || 1;
+      const outRx = dzR / lenR;
+      const outRz = -dxR / lenR;
+      pushSideWall(sidewalkVerts, prevSR, curSR, outRx, outRz, wallDepth);
+
+      if (isBridgeNode) {
+        const uPrevL = new THREE.Vector3(prevSL.x, prevSL.y - wallDepth, prevSL.z);
+        const uPrevR = new THREE.Vector3(prevSR.x, prevSR.y - wallDepth, prevSR.z);
+        const uCurL = new THREE.Vector3(curSL.x, curSL.y - wallDepth, curSL.z);
+        const uCurR = new THREE.Vector3(curSR.x, curSR.y - wallDepth, curSR.z);
+        pushQuadDown(soffitVerts, uPrevL, uPrevR, uCurR, uCurL);
+
+        const rH = isMetro ? 0.56 : 0.46;
+        const rW = 0.24;
+        const pLIn = new THREE.Vector3(prevSL.x - outLx * rW, prevSL.y + rH, prevSL.z - outLz * rW);
+        const pLOut = new THREE.Vector3(prevSL.x, prevSL.y + rH, prevSL.z);
+        const cLIn = new THREE.Vector3(curSL.x - outLx * rW, curSL.y + rH, curSL.z - outLz * rW);
+        const cLOut = new THREE.Vector3(curSL.x, curSL.y + rH, curSL.z);
+        pushQuadUp(railVerts, pLOut, pLIn, cLIn, cLOut);
+        pushSideWall(railVerts, pLOut, cLOut, outLx, outLz, rH);
+        pushSideWall(railVerts, pLIn, cLIn, -outLx, -outLz, rH);
+
+        const pRIn = new THREE.Vector3(prevSR.x - outRx * rW, prevSR.y + rH, prevSR.z - outRz * rW);
+        const pROut = new THREE.Vector3(prevSR.x, prevSR.y + rH, prevSR.z);
+        const cRIn = new THREE.Vector3(curSR.x - outRx * rW, curSR.y + rH, curSR.z - outRz * rW);
+        const cROut = new THREE.Vector3(curSR.x, curSR.y + rH, curSR.z);
+        pushQuadUp(railVerts, pRIn, pROut, cROut, cRIn);
+        pushSideWall(railVerts, pROut, cROut, outRx, outRz, rH);
+        pushSideWall(railVerts, pRIn, cRIn, -outRx, -outRz, rH);
+      }
+
+      if (!isMetro) {
+        const cDx = curC.x - prevC.x;
+        const cDz = curC.z - prevC.z;
+        const cLen = Math.hypot(cDx, cDz) || 1;
+        const crx = -cDz / cLen;
+        const crz = cDx / cLen;
+        if (armA.is4Lane || armB.is4Lane) {
+          for (const offset of [-0.14, 0.14]) {
+            const w = 0.07;
+            const a1 = new THREE.Vector3(prevC.x + crx * (offset - w), prevC.y, prevC.z + crz * (offset - w));
+            const a2 = new THREE.Vector3(prevC.x + crx * (offset + w), prevC.y, prevC.z + crz * (offset + w));
+            const b1 = new THREE.Vector3(curC.x + crx * (offset - w), curC.y, curC.z + crz * (offset - w));
+            const b2 = new THREE.Vector3(curC.x + crx * (offset + w), curC.y, curC.z + crz * (offset + w));
+            pushQuadUp(yellowVerts, a1, a2, b2, b1);
+          }
+        } else if (i % 2 === 1) {
+          const w = 0.08;
+          const a1 = new THREE.Vector3(prevC.x - crx * w, prevC.y, prevC.z - crz * w);
+          const a2 = new THREE.Vector3(prevC.x + crx * w, prevC.y, prevC.z + crz * w);
+          const b1 = new THREE.Vector3(curC.x - crx * w, curC.y, curC.z - crz * w);
+          const b2 = new THREE.Vector3(curC.x + crx * w, curC.y, curC.z + crz * w);
+          pushQuadUp(yellowVerts, a1, a2, b2, b1);
+        }
+      }
 
       prevSL = curSL;
       prevAL = curAL;
       prevAR = curAR;
       prevSR = curSR;
+      prevC = curC;
     }
+    void baseY;
   }
 
   private buildDeadEndCap(
@@ -1503,15 +1780,32 @@ export class RoadMeshBuilder {
     arms: JunctionArm[],
     isMetro: boolean,
     isPureElevated: boolean,
+    terrain: TerrainData,
     sidewalkVerts: number[],
     asphaltVerts: number[],
     metroDeckVerts: number[],
+    soffitVerts: number[],
     whiteVerts: number[],
   ): void {
     // Sort arms counter-clockwise around node center in XZ
     const sorted = [...arms].sort((a, b) => a.angle - b.angle);
-    const centerSide = new THREE.Vector3(node.x, baseY, node.z);
-    const centerAsp = new THREE.Vector3(node.x, baseY + 0.04, node.z);
+    let hubY = 0;
+    let maxHalf = 0;
+    let anyBridgeArm = false;
+    for (const a of sorted) {
+      hubY += a.sideLeft.y;
+      maxHalf = Math.max(maxHalf, a.totalHalfW);
+      if (a.isBridgeSpan) anyBridgeArm = true;
+    }
+    hubY = sorted.length > 0 ? hubY / sorted.length : baseY;
+    const groundH = terrain.getHeightAt(node.x, node.z);
+    const isBridgeHub =
+      anyBridgeArm || isPureElevated || hubY - groundH > 1.25 || groundH < terrain.waterLevel + 0.25;
+    const wallDepth = isBridgeHub ? 1.35 : 1.15;
+    const maxFilletRadius = maxHalf * 1.65;
+
+    const centerSide = new THREE.Vector3(node.x, hubY, node.z);
+    const centerAsp = new THREE.Vector3(node.x, hubY + 0.04, node.z);
     const deckVerts = isMetro ? metroDeckVerts : asphaltVerts;
 
     for (let i = 0; i < sorted.length; i++) {
@@ -1526,6 +1820,8 @@ export class RoadMeshBuilder {
       // 2. Corner fillet bridging curr.Right -> next.Left
       let gap = next.angle - curr.angle;
       if (gap <= 0) gap += Math.PI * 2;
+      const edgeSideY = (curr.sideRight.y + next.sideLeft.y) * 0.5;
+      const edgeAspY = (curr.aspRight.y + next.aspLeft.y) * 0.5;
 
       if (Math.abs(gap - Math.PI) < 0.28) {
         // Straight-through side of a T-junction: flush straight curb + sidewalk shoulder (no bulge)
@@ -1537,38 +1833,36 @@ export class RoadMeshBuilder {
           next.sideLeft,
           (curr.sideRight.x + next.sideLeft.x) * 0.5 - node.x,
           (curr.sideRight.z + next.sideLeft.z) * 0.5 - node.z,
+          wallDepth,
         );
+        if (isBridgeHub) {
+          const uCenter = new THREE.Vector3(node.x, hubY - wallDepth, node.z);
+          const uCurrR = new THREE.Vector3(curr.sideRight.x, curr.sideRight.y - wallDepth, curr.sideRight.z);
+          const uNextL = new THREE.Vector3(next.sideLeft.x, next.sideLeft.y - wallDepth, next.sideLeft.z);
+          pushTriDown(soffitVerts, uCenter, uCurrR, uNextL);
+        }
       } else {
-        // Intersect curb tangents inward for crisp 2-lane <-> 4-lane corner fillets
+        // Intersect curb tangents inward, clamped so oblique corners never spike
         const inDirA = { x: -curr.dirX, z: -curr.dirZ };
         const inDirB = { x: -next.dirX, z: -next.dirZ };
-        const rawSideHit = intersectLines2D(
-          { x: curr.sideRight.x, z: curr.sideRight.z },
+        const ctrlSide = this.clampedEdgeCtrl(
+          node,
+          curr.sideRight,
           inDirA,
-          { x: next.sideLeft.x, z: next.sideLeft.z },
+          next.sideLeft,
           inDirB,
+          edgeSideY,
+          maxFilletRadius,
         );
-        const rawAspHit = intersectLines2D(
-          { x: curr.aspRight.x, z: curr.aspRight.z },
+        const ctrlAsp = this.clampedEdgeCtrl(
+          node,
+          curr.aspRight,
           inDirA,
-          { x: next.aspLeft.x, z: next.aspLeft.z },
+          next.aspLeft,
           inDirB,
+          edgeAspY,
+          maxFilletRadius,
         );
-
-        const ctrlSide = rawSideHit
-          ? new THREE.Vector3(rawSideHit.x, baseY, rawSideHit.z)
-          : new THREE.Vector3(
-              (curr.sideRight.x + next.sideLeft.x) * 0.5,
-              baseY,
-              (curr.sideRight.z + next.sideLeft.z) * 0.5,
-            );
-        const ctrlAsp = rawAspHit
-          ? new THREE.Vector3(rawAspHit.x, baseY + 0.04, rawAspHit.z)
-          : new THREE.Vector3(
-              (curr.aspRight.x + next.aspLeft.x) * 0.5,
-              baseY + 0.04,
-              (curr.aspRight.z + next.aspLeft.z) * 0.5,
-            );
 
         const steps = 8;
         let prevS = curr.sideRight;
@@ -1592,11 +1886,25 @@ export class RoadMeshBuilder {
             nextS,
             (prevS.x + nextS.x) * 0.5 - node.x,
             (prevS.z + nextS.z) * 0.5 - node.z,
+            wallDepth,
           );
+          if (isBridgeHub) {
+            const uCenter = new THREE.Vector3(node.x, hubY - wallDepth, node.z);
+            const uPrevS = new THREE.Vector3(prevS.x, prevS.y - wallDepth, prevS.z);
+            const uNextS = new THREE.Vector3(nextS.x, nextS.y - wallDepth, nextS.z);
+            pushTriDown(soffitVerts, uCenter, uPrevS, uNextS);
+          }
 
           prevS = nextS;
           prevA = nextA;
         }
+      }
+
+      if (isBridgeHub) {
+        const uCenter = new THREE.Vector3(node.x, hubY - wallDepth, node.z);
+        const uCurrL = new THREE.Vector3(curr.sideLeft.x, curr.sideLeft.y - wallDepth, curr.sideLeft.z);
+        const uCurrR = new THREE.Vector3(curr.sideRight.x, curr.sideRight.y - wallDepth, curr.sideRight.z);
+        pushTriDown(soffitVerts, uCenter, uCurrL, uCurrR);
       }
 
       // 3. Crosswalk zebra bars at ground 3+ way intersections
@@ -1657,6 +1965,135 @@ export class RoadMeshBuilder {
     }
   }
 
+  public setXrayTunnel(
+    segmentId: string | null,
+    floodDepth: number,
+    roads: RoadGraph,
+    terrain: TerrainData,
+  ): void {
+    const key = segmentId ? `${segmentId}_${roads.version}_${Math.round(floodDepth * 20)}` : '';
+    if (key === this.xrayKey) return;
+    this.xrayKey = key;
+
+    while (this.xrayGroup.children.length > 0) {
+      const child = this.xrayGroup.children.pop()!;
+      this.xrayGroup.remove(child);
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+        else child.material.dispose();
+      }
+    }
+
+    if (!segmentId) return;
+    const seg = roads.segments.get(segmentId);
+    if (!seg || !isTunnelRoadType(seg.type)) return;
+
+    const curve = roads.getSegmentCurve(seg);
+    const spec = ROAD_SPECS[seg.type];
+    const rX = spec.asphaltWidth * 0.5 + 0.4;
+    const rY = 3.7;
+    const steps = Math.max(12, Math.ceil(seg.length / 2.0));
+
+    const shellVerts: number[] = [];
+    const lightVerts: number[] = [];
+    const waterVerts: number[] = [];
+    const waterFill = Math.min(2.0, floodDepth);
+
+    for (let i = 0; i < steps; i++) {
+      const t0 = i / steps;
+      const t1 = (i + 1) / steps;
+      const p0 = evalQuadBezier(curve.p0, curve.p1, curve.p2, t0);
+      const p1 = evalQuadBezier(curve.p0, curve.p1, curve.p2, t1);
+      const tan0 = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, t0);
+      const tan1 = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, t1);
+      const rx0 = -tan0.z;
+      const rz0 = tan0.x;
+      const rx1 = -tan1.z;
+      const rz1 = tan1.x;
+      const y0 = getSegmentSampleY(seg, t0, p0, roads, terrain);
+      const y1 = getSegmentSampleY(seg, t1, p1, roads, terrain);
+
+      const archSegs = 8;
+      for (let k = 0; k < archSegs; k++) {
+        const ang0 = (k / archSegs) * Math.PI;
+        const ang1 = ((k + 1) / archSegs) * Math.PI;
+        const off0 = -Math.cos(ang0) * rX;
+        const h0 = Math.sin(ang0) * rY;
+        const off1 = -Math.cos(ang1) * rX;
+        const h1 = Math.sin(ang1) * rY;
+        const a0 = new THREE.Vector3(p0.x + rx0 * off0, y0 + h0, p0.z + rz0 * off0);
+        const a1 = new THREE.Vector3(p0.x + rx0 * off1, y0 + h1, p0.z + rz0 * off1);
+        const b1 = new THREE.Vector3(p1.x + rx1 * off1, y1 + h1, p1.z + rz1 * off1);
+        const b0 = new THREE.Vector3(p1.x + rx1 * off0, y1 + h0, p1.z + rz1 * off0);
+        shellVerts.push(
+          a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b1.x, b1.y, b1.z,
+          a0.x, a0.y, a0.z, b1.x, b1.y, b1.z, b0.x, b0.y, b0.z,
+        );
+      }
+
+      // Glowing ceiling inspection strip
+      const lw = 0.28;
+      const c0L = new THREE.Vector3(p0.x - rx0 * lw, y0 + rY - 0.16, p0.z - rz0 * lw);
+      const c0R = new THREE.Vector3(p0.x + rx0 * lw, y0 + rY - 0.16, p0.z + rz0 * lw);
+      const c1R = new THREE.Vector3(p1.x + rx1 * lw, y1 + rY - 0.16, p1.z + rz1 * lw);
+      const c1L = new THREE.Vector3(p1.x - rx1 * lw, y1 + rY - 0.16, p1.z - rz1 * lw);
+      pushQuadUp(lightVerts, c0L, c0R, c1R, c1L);
+
+      // Visible water layer inside flooded tunnels
+      if (waterFill > 0.05) {
+        const hw = spec.asphaltWidth * 0.5 + 0.1;
+        const w0L = new THREE.Vector3(p0.x - rx0 * hw, y0 + waterFill, p0.z - rz0 * hw);
+        const w0R = new THREE.Vector3(p0.x + rx0 * hw, y0 + waterFill, p0.z + rz0 * hw);
+        const w1R = new THREE.Vector3(p1.x + rx1 * hw, y1 + waterFill, p1.z + rz1 * hw);
+        const w1L = new THREE.Vector3(p1.x - rx1 * hw, y1 + waterFill, p1.z - rz1 * hw);
+        pushQuadUp(waterVerts, w0L, w0R, w1R, w1L);
+      }
+    }
+
+    if (shellVerts.length > 0) {
+      const m = new THREE.Mesh(
+        buildBufferGeo(shellVerts),
+        new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.28,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      m.renderOrder = 6;
+      this.xrayGroup.add(m);
+    }
+
+    if (lightVerts.length > 0) {
+      const m = new THREE.Mesh(
+        buildBufferGeo(lightVerts),
+        new THREE.MeshBasicMaterial({
+          color: 0xfef08a,
+          side: THREE.DoubleSide,
+        }),
+      );
+      m.renderOrder = 7;
+      this.xrayGroup.add(m);
+    }
+
+    if (waterVerts.length > 0) {
+      const m = new THREE.Mesh(
+        buildBufferGeo(waterVerts),
+        new THREE.MeshBasicMaterial({
+          color: 0x0284c7,
+          transparent: true,
+          opacity: 0.62,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      m.renderOrder = 7;
+      this.xrayGroup.add(m);
+    }
+  }
+
   private clearMeshes(): void {
     for (const obj of this.meshes) {
       this.group.remove(obj);
@@ -1668,6 +2105,7 @@ export class RoadMeshBuilder {
   }
 
   public dispose(): void {
+    this.setXrayTunnel(null, 0, { segments: new Map() } as RoadGraph, {} as TerrainData);
     this.clearMeshes();
     this.sidewalkMat.dispose();
     this.asphaltMat.dispose();

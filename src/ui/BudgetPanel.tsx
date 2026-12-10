@@ -35,7 +35,7 @@ export function BudgetPanel() {
   ];
 
   return (
-    <aside className="pointer-events-auto fixed left-3.5 top-20 z-20 w-72 rounded-2xl border border-stone-200/70 bg-stone-900/86 p-3.5 text-stone-100 shadow-xl backdrop-blur-md">
+    <aside className="pointer-events-auto absolute left-3 top-0 z-20 w-72 max-h-[calc(100%-6.5rem)] overflow-y-auto rounded-2xl border border-stone-200/70 bg-stone-900/86 p-3.5 text-stone-100 shadow-xl backdrop-blur-md">
       <div className="mb-3 flex items-center justify-between border-b border-stone-700/70 pb-2">
         <div className="flex items-center gap-2">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-400/20 text-amber-300">

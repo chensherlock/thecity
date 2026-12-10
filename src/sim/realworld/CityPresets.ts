@@ -21,13 +21,14 @@ export interface RealCitySpanOption {
 }
 
 export const REAL_CITY_MIN_SPAN_METERS = 1200;
-export const REAL_CITY_MAX_SPAN_METERS = 10000;
+export const REAL_CITY_MAX_SPAN_METERS = 40_075_000;
+export const REAL_CITY_DEFAULT_SPAN_METERS = 50_000;
 
 export const REAL_CITY_SPAN_OPTIONS: RealCitySpanOption[] = [
-  { spanMeters: 1800, label: '1.8 km', subtitle: '細緻街廓' },
-  { spanMeters: 3500, label: '3.5 km', subtitle: '都會核心' },
-  { spanMeters: 6000, label: '6 km', subtitle: '跨區城鎮' },
-  { spanMeters: 10000, label: '10 km', subtitle: '大都會全景' },
+  { spanMeters: 2_000, label: '2 km', subtitle: '都會街區' },
+  { spanMeters: 50_000, label: '50 km', subtitle: '都市盆地' },
+  { spanMeters: 1_000_000, label: '1,000 km', subtitle: '國家島嶼' },
+  { spanMeters: 40_075_000, label: '全球', subtitle: '40,075 km' },
 ];
 
 export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
@@ -38,7 +39,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '台灣',
     lat: 25.0418,
     lon: 121.5645,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '信義計畫區、101 摩天聚落與基隆河走廊',
     fallbackTerrain: 'valley',
   },
@@ -49,7 +50,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '台灣',
     lat: 22.6163,
     lon: 120.2945,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '愛河入海口、高雄港埠與亞洲新灣區',
     fallbackTerrain: 'island',
   },
@@ -60,7 +61,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '日本',
     lat: 35.6675,
     lon: 139.7705,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '臨海高架路網、都會運河與超高樓群',
     fallbackTerrain: 'plains',
   },
@@ -71,7 +72,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '美國',
     lat: 40.7081,
     lon: -74.0065,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '格狀街區、金融中心摩天群與東河水域',
     fallbackTerrain: 'island',
   },
@@ -82,7 +83,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '美國',
     lat: 37.7915,
     lon: -122.3985,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '丘陵起伏地形、濱海大道與商業樞紐',
     fallbackTerrain: 'hills',
   },
@@ -93,7 +94,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '英國',
     lat: 51.5054,
     lon: -0.0235,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '泰晤士河曲折半島、水岸與金融商區',
     fallbackTerrain: 'valley',
   },
@@ -104,7 +105,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '澳洲',
     lat: -33.8615,
     lon: 151.209,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '海灣岬角、港區水域與海濱商業天際線',
     fallbackTerrain: 'island',
   },
@@ -115,7 +116,7 @@ export const REAL_WORLD_CITY_PRESETS: RealWorldCityPreset[] = [
     country: '香港',
     lat: 22.283,
     lon: 114.1588,
-    spanMeters: 1800,
+    spanMeters: REAL_CITY_DEFAULT_SPAN_METERS,
     subtitle: '山海夾擊極致密度、太平山麓與維港岸線',
     fallbackTerrain: 'hills',
   },

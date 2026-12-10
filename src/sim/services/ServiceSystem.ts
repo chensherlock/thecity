@@ -1,6 +1,6 @@
 import type { TerrainData } from '../TerrainData';
 import { closestPointOnQuadBezier } from '../road/BezierMath';
-import { isGroundRoadType } from '../road/RoadElevation';
+import { isGroundRoadType, isTunnelRoadType } from '../road/RoadElevation';
 import type { RoadGraph } from '../road/RoadGraph';
 import { ROAD_SPECS, type Vec2 } from '../road/RoadTypes';
 import type { ZoneSystem } from '../zoning/ZoneSystem';
@@ -87,7 +87,7 @@ export class ServiceSystem {
     let nearestMetroDistSq = 28 * 28;
 
     for (const seg of roads.segments.values()) {
-      if (seg.type === 'road_tunnel') {
+      if (isTunnelRoadType(seg.type)) {
         const portalClear = 9.0;
         const startNode = roads.nodes.get(seg.startNodeId);
         const endNode = roads.nodes.get(seg.endNodeId);
@@ -573,7 +573,7 @@ export class ServiceSystem {
       powerSupply += spec.powerOutput;
       waterSupply += spec.waterOutput;
       wasteCapacity += spec.wasteOutput ?? 0;
-      powerDemand += 3;
+      powerDemand += s.type === 'desalination_plant' ? 14 : 3;
       waterDemand += 2;
       wasteProduced += 1;
     }
@@ -817,7 +817,11 @@ export class ServiceSystem {
     return (cov.fire + cov.police + cov.clinic + cov.education + cov.park + cov.transit) / 6;
   }
 
-  public computeHappiness(taxRates: TaxRates, avgCongestion: number): number {
+  public computeHappiness(
+    taxRates: TaxRates,
+    avgCongestion: number,
+    extraPenalty = 0,
+  ): number {
     let covSum = 0;
     let transitSum = 0;
     for (const cov of this.segmentCoverage.values()) {
@@ -856,8 +860,9 @@ export class ServiceSystem {
     const taxMod = (9 - avgTax) * 2.2;
     const trafficPenalty = avgCongestion * 12;
 
-    const score = 70 + avgCov * 18 + avgTransit * 8 + utilityMod + taxMod - trafficPenalty;
-    return Math.round(clamp(score, 15, 100));
+    const score =
+      70 + avgCov * 18 + avgTransit * 8 + utilityMod + taxMod - trafficPenalty - extraPenalty;
+    return Math.round(clamp(score, 10, 100));
   }
 
   public refreshElevations(terrain: TerrainData): void {
