@@ -1,8 +1,34 @@
-import type { LaneGraph } from '../road/LaneGraph';
+import type { DirectedLane, LaneGraph } from '../road/LaneGraph';
+
+export function laneSeconds(lane: DirectedLane): number {
+  const travel = lane.length / Math.max(1, lane.speedLimit);
+  return travel * (1 + lane.congestion * 2.5) + (lane.kind === 'connector' ? 0.35 : 0)
+    + (lane.incidentDelay ?? 0);
+}
 
 interface OpenEntry {
   laneId: string;
   f: number;
+}
+
+// When the destination lies behind the origin on a one-way street, the
+// ordinary same-segment shortcut would skip the entire return loop.
+export function findReturnPath(graph: LaneGraph, laneId: string, blocked: ReadonlySet<string>) {
+  const lane = graph.lanes.get(laneId);
+  if (!lane?.segmentId || graph.lanesBySegment.get(lane.segmentId)?.some(id =>
+    graph.lanes.get(id)?.direction !== lane.direction)) return null;
+  let best: string[] | null = null;
+  let shortest = Infinity;
+  for (const connector of lane.outgoing) {
+    const path = findLanePath(graph, connector, lane.segmentId, 900, blocked);
+    if (!path) continue;
+    const distance = path.reduce((sum, id) => sum + graph.lanes.get(id)!.length, 0);
+    if (distance < shortest) {
+      best = [laneId, ...path];
+      shortest = distance;
+    }
+  }
+  return best;
 }
 
 /**
@@ -73,11 +99,7 @@ export function findLanePath(
         continue;
       }
 
-      const baseCost =
-        (nextLane.length / Math.max(1, nextLane.speedLimit)) *
-        (1 + nextLane.congestion * 2.5);
-      const turnPenalty = nextLane.kind === 'connector' ? 0.35 : 0;
-      const tentativeG = currG + baseCost + turnPenalty;
+      const tentativeG = currG + laneSeconds(nextLane);
 
       if (tentativeG < (gScore.get(nextId) ?? Infinity)) {
         cameFrom.set(nextId, current);

@@ -524,23 +524,83 @@ function buildPark(): THREE.Group {
   return g;
 }
 
+let cachedSolarMat: THREE.MeshStandardMaterial | null = null;
+function getSolarPanelMaterial(): THREE.MeshStandardMaterial {
+  if (cachedSolarMat) return cachedSolarMat;
+  let tex: THREE.CanvasTexture | null = null;
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      // Deep dark monocrystalline silicon navy-slate base
+      const grad = ctx.createLinearGradient(0, 0, 128, 128);
+      grad.addColorStop(0, '#0c1829');
+      grad.addColorStop(0.5, '#132642');
+      grad.addColorStop(1, '#0d1b30');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 128, 128);
+
+      // Subtle silicon wafer cell grid lines & thin silver busbars
+      ctx.strokeStyle = 'rgba(186, 204, 226, 0.36)';
+      ctx.lineWidth = 2;
+      for (let i = 1; i < 4; i++) {
+        const p = i * 32;
+        ctx.beginPath();
+        ctx.moveTo(p, 0);
+        ctx.lineTo(p, 128);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, p);
+        ctx.lineTo(128, p);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(203, 213, 225, 0.16)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 128; i += 8) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i, 128);
+        ctx.stroke();
+      }
+      tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+    }
+  }
+  cachedSolarMat = new THREE.MeshStandardMaterial({
+    color: tex ? 0xffffff : 0x11223b,
+    map: tex,
+    roughness: 0.22,
+    metalness: 0.45,
+  });
+  return cachedSolarMat;
+}
+
 function buildSolarPower(): THREE.Group {
   const g = new THREE.Group();
   addPlinth(g, 9.2, 9.2);
 
   // Control inverter shed
   addBox(g, 2.4, 1.8, 2.2, -3.0, 0.98, 2.8, 0xe8edf2, 0.8, 'wall');
-  addBox(g, 2.6, 0.22, 2.4, -3.0, 1.98, 2.8, 0x3b9694, 0.7, 'metal');
+  addBox(g, 2.6, 0.22, 2.4, -3.0, 1.98, 2.8, 0x475569, 0.7, 'metal');
   addBox(g, 0.75, 1.2, 0.14, -3.0, 0.68, 3.92, 0x525861, 0.65, 'metal');
 
-  // 3 rows of tilted blue photovoltaic solar arrays
+  // 3 rows of tilted dark monocrystalline photovoltaic solar arrays with aluminum frames
+  const solarMat = getSolarPanelMaterial();
+  const panelGeo = new THREE.BoxGeometry(1.85, 0.1, 1.65);
   for (const rz of [-2.7, 0.1, 2.9]) {
     for (const rx of [-2.4, 0.8, 2.8]) {
       if (rz > 2 && rx < 0) continue;
       addCylinder(g, 0.1, 0.14, 0.85, rx, 0.48, rz, 0x7c848d, 6, 0.6, 'metal');
-      const panel = addBox(g, 1.85, 0.12, 1.65, rx, 0.98, rz, 0x1e40af, 0.24);
+      const panel = new THREE.Mesh(panelGeo, solarMat);
+      panel.position.set(rx, 0.99, rz);
       panel.rotation.x = 0.38;
-      const frame = addBox(g, 1.96, 0.08, 1.76, rx, 0.93, rz, 0xd4dde6, 0.5, 'metal');
+      panel.castShadow = true;
+      panel.receiveShadow = true;
+      g.add(panel);
+      const frame = addBox(g, 1.98, 0.08, 1.78, rx, 0.93, rz, 0xcbd5e1, 0.42, 'metal');
       frame.rotation.x = 0.38;
     }
   }
@@ -625,10 +685,26 @@ function buildNuclearPower(): THREE.Group {
   // Twin hyperbolic cooling towers with upper steam emitters
   const emitters: SmokeEmitterSpec[] = [];
   for (const cx of [-2.4, 2.4]) {
-    addCylinder(g, 1.45, 2.25, 5.2, cx, 2.68, -2.3, 0xe8e4dc, 16, 0.86, 'stone');
-    addCylinder(g, 1.78, 1.45, 3.1, cx, 6.83, -2.3, 0xf2eee6, 16, 0.84, 'stone');
-    addCylinder(g, 1.88, 1.88, 0.36, cx, 8.45, -2.3, 0xb5aea2, 16, 0.85, 'stone');
-    emitters.push({ x: cx, y: 8.75, z: -2.3, scale: 1.85, color: 0xf8fafc, rate: 3.4 });
+    // Continuous hyperboloid, with a rolled rim and a recessed inner wall.
+    const profile: THREE.Vector2[] = [];
+    const radius = (y: number) => 1.38 * Math.sqrt(1 + ((y - 7.25) / 5.05) ** 2);
+    for (let i = 0; i <= 24; i++) {
+      const y = 0.75 + i * 0.4;
+      profile.push(new THREE.Vector2(radius(y), y));
+    }
+    profile.push(new THREE.Vector2(1.73, 10.35), new THREE.Vector2(1.73, 10.55),
+      new THREE.Vector2(1.49, 10.55), new THREE.Vector2(1.24, 7.25));
+    const shell = new THREE.Mesh(new THREE.LatheGeometry(profile, 36), getMat(0xe3e1d9, 0.9, 0.02, 'stone'));
+    shell.position.set(cx, 0, -2.75);
+    shell.castShadow = shell.receiveShadow = true;
+    g.add(shell);
+    addCylinder(g, 1.26, 1.26, 0.1, cx, 7.25, -2.75, 0x353e43);
+    addCylinder(g, 2.04, 2.04, 0.68, cx, 0.4, -2.75, 0x36434b);
+    for (let i = 0; i < 18; i++) {
+      const a = i * Math.PI / 9;
+      addBox(g, 0.14, 0.82, 0.14, cx + 2.13 * Math.cos(a), 0.43, -2.75 + 2.13 * Math.sin(a), 0xc1beb6);
+    }
+    emitters.push({ x: cx, y: 10.65, z: -2.75, scale: 2, color: 0xf8fafc, rate: 3.4 });
   }
   g.userData.smokeEmitters = emitters;
 
@@ -645,20 +721,52 @@ function buildIncinerator(): THREE.Group {
 
   // Sloped truck tipping ramp + bay door
   const ramp = addBox(g, 2.8, 0.4, 3.2, -2.6, 0.9, 2.2, 0xb5aea2, 0.9, 'stone');
-  ramp.rotation.x = -0.28;
-  addBox(g, 2.3, 1.9, 0.2, 1.2, 1.02, 2.62, 0x3b4048, 0.7, 'metal');
+  ramp.rotation.x = 0.28;
+  addBox(g, 2.65, 0.72, 1.8, -2.6, 0.48, 1.56, 0x908e86, 0.85, 'stone');
+  addBox(g, 2.6, 2.1, 0.32, -2.6, 1.88, 0.57, 0x505e67, 0.6, 'metal');
+  addBox(g, 2.9, 0.19, 1.2, -2.6, 3.01, 0.91, 0xe6a23d, 0.54, 'metal');
+  for (const x of [-1.75, -0.55, 0.65, 1.85, 3.05]) {
+    addBox(g, 0.11, 3.62, 0.15, x, 2.02, 2.62, 0xbcc5c9, 0.6, 'metal');
+  }
+  for (const z of [-1.35, -0.3, 0.75, 1.8]) {
+    addBox(g, 0.12, 0.72, 0.88, 3.41, 2.92, z, PALETTE.shopGlass, 0.22, 'windowCom');
+  }
+  for (const x of [0, 1.8]) {
+    addBox(g, 1.25, 0.42, 1.25, x, 4.32, -0.38, 0x8c989f, 0.64, 'metal');
+    addCylinder(g, 0.49, 0.49, 0.1, x, 4.55, -0.38, 0x354249);
+  }
+  addBox(g, 2.3, 1.9, 0.2, 1.2, 1.02, 2.71, 0x3b4048, 0.7, 'metal');
 
   // Flue gas scrubber cylinder + glowing furnace viewport
   addCylinder(g, 1.0, 1.0, 4.4, -2.4, 2.28, -1.3, 0xd8d2c6, 12, 0.65, 'metal');
-  addBox(g, 0.9, 0.7, 0.2, 1.2, 2.6, 2.62, 0xf97316, 0.3);
+  addBox(g, 0.9, 0.7, 0.2, 1.2, 2.6, 2.72, 0xf97316, 0.3);
 
-  // Tall red-white smokestack
-  addCylinder(g, 0.52, 0.76, 8.2, -0.4, 4.18, -2.6, 0x73554b, 12, 0.84);
-  addCylinder(g, 0.58, 0.6, 0.85, -0.4, 7.35, -2.6, 0xe14b4b, 12, 0.7);
-  addCylinder(g, 0.62, 0.62, 0.45, -0.4, 8.15, -2.6, 0xf4f0e8, 12, 0.7);
-
+  // High-visibility tapered stack, flue duct and two access galleries.
+  const cx = -0.4, cz = -3.2;
+  addCylinder(g, 0.92, 1.1, 1.4, cx, 0.78, cz, 0x8c9397, 24, 0.85, 'stone');
+  addBox(g, 2.6, 0.64, 0.62, -1.35, 3.65, cz, 0x9aa4aa, 0.5, 'metal');
+  addBox(g, 0.62, 0.64, 2, -2.4, 3.65, -2.32, 0x9aa4aa, 0.5, 'metal');
+  for (let i = 0; i < 9; i++) {
+    const r = 0.82 - i * 0.04;
+    addCylinder(g, r - 0.04, r, 1.6, cx, 2.2 + i * 1.6, cz,
+      i % 2 ? 0xf9f4e9 : 0xd83d30, 24, 0.72);
+    if (i === 3 || i === 7) {
+      const y = 3 + i * 1.6;
+      addCylinder(g, r + 0.27, r + 0.27, 0.12, cx, y, cz, 0x46525b, 24, 0.6, 'metal');
+      const rail = new THREE.Mesh(new THREE.TorusGeometry(r + 0.23, 0.035, 6, 24), getMat(0xf5b343));
+      rail.rotation.x = Math.PI / 2;
+      rail.position.set(cx, y + 0.34, cz);
+      g.add(rail);
+      for (let j = 0; j < 8; j++) {
+        const a = j * Math.PI / 4;
+        addBox(g, 0.045, 0.36, 0.045, cx + (r + 0.23) * Math.cos(a), y + 0.17, cz + (r + 0.23) * Math.sin(a), 0xf5b343);
+      }
+    }
+  }
+  addCylinder(g, 0.51, 0.51, 0.18, cx, 15.84, cz, 0x48535d);
+  addCylinder(g, 0.4, 0.4, 0.03, cx, 15.94, cz, 0x22282b);
   g.userData.smokeEmitters = [
-    { x: -0.4, y: 8.55, z: -2.6, scale: 1.2, color: 0x78716c, rate: 2.5 },
+    { x: cx, y: 16, z: cz, scale: 1.2, color: 0x908b84, rate: 2.5 },
   ] satisfies SmokeEmitterSpec[];
 
   return g;
@@ -817,35 +925,113 @@ function buildWaterWell(): THREE.Group {
   return g;
 }
 
+function buildMoistureCollector(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 5.8, 5.8);
+
+  // Central brushed-steel atmospheric condenser tower + blue collected water reservoir
+  addCylinder(g, 1.25, 1.38, 1.45, 0, 0.82, 0, 0x0284c7, 16, 0.35, 'metal');
+  addCylinder(g, 0.32, 0.38, 4.4, 0, 3.3, 0, 0xcbd5e1, 12, 0.4, 'metal');
+
+  // Three angled atmospheric fog/dew mesh collector sails arranged radially
+  for (let i = 0; i < 3; i++) {
+    const ang = (i * Math.PI * 2) / 3;
+    const arm = new THREE.Group();
+    arm.rotation.y = ang;
+    addBox(arm, 2.2, 2.6, 0.12, 1.4, 3.8, 0, 0x7dd3fc, 0.28, 'windowCom');
+    addBox(arm, 2.35, 0.14, 0.18, 1.4, 5.1, 0, 0x334155, 0.55, 'metal');
+    addBox(arm, 2.35, 0.14, 0.18, 1.4, 2.5, 0, 0x334155, 0.55, 'metal');
+    g.add(arm);
+  }
+
+  // Top solar intake cap & glowing status ring
+  addCylinder(g, 0.95, 0.42, 0.45, 0, 5.65, 0, 0x0ea5e9, 14, 0.3, 'metal');
+  return g;
+}
+
 function buildFerryPier(): THREE.Group {
   const g = new THREE.Group();
-  addPlinth(g, 8.0, 6.0);
+  // Concrete waterfront quay deck & deep seawall foundation on land (-Z side)
+  addBox(g, 8.6, 1.8, 4.8, 0, -0.82, -1.6, 0x787166, 0.92, 'stone');
+  addBox(g, 8.8, 0.24, 5.0, 0, 0.14, -1.6, 0xd6d3cd, 0.85, 'stone');
 
-  // Waterfront promenade apron + ticket hall on land (-Z side)
-  addBox(g, 6.2, 2.5, 3.0, 0, 1.35, -1.3, 0xf4ece0, 0.84, 'wall');
-  addBox(g, 6.8, 0.34, 3.6, 0, 2.75, -1.2, 0x0e7490, 0.55, 'metal');
-  addBox(g, 4.4, 1.5, 0.16, 0, 1.15, 0.22, PALETTE.shopGlass, 0.24, 'windowCom');
+  // Modern coastal ferry terminal pavilion (-Z side)
+  addBox(g, 6.6, 2.5, 3.2, 0, 1.5, -1.7, 0xf8fafc, 0.78, 'wall');
+  // Panoramic waterfront glass facade & ticket windows
+  addBox(g, 5.4, 1.65, 0.16, 0, 1.35, -0.05, PALETTE.shopGlass, 0.2, 'windowCom');
+  addBox(g, 0.16, 1.4, 2.2, -3.32, 1.35, -1.7, PALETTE.shopGlass, 0.22, 'windowCom');
+  addBox(g, 0.16, 1.4, 2.2, 3.32, 1.35, -1.7, PALETTE.shopGlass, 0.22, 'windowCom');
+  // Sweeping wave-shaped coastal terminal roof canopy
+  const roofL = addBox(g, 4.0, 0.24, 4.2, -1.85, 3.05, -1.5, 0x0e7490, 0.48, 'metal');
+  roofL.rotation.z = 0.14;
+  const roofR = addBox(g, 4.0, 0.24, 4.2, 1.85, 3.05, -1.5, 0x0e7490, 0.48, 'metal');
+  roofR.rotation.z = -0.14;
+  addBox(g, 7.6, 0.14, 0.28, 0, 2.86, 0.55, 0x38bdf8, 0.4, 'metal');
+  // Rooftop harbor clock / ferry sign tower
+  addBox(g, 2.6, 0.72, 0.28, 0, 3.55, -0.2, 0x1e293b, 0.5, 'metal');
+  addBox(g, 2.2, 0.44, 0.08, 0, 3.55, -0.04, 0xfef08a, 0.25, 'lamp');
 
-  // Timber pier deck extending out over water (+Z side) supported by pilings
-  addBox(g, 4.6, 0.32, 9.5, 0, 0.68, 4.4, 0x9c6b43, 0.86, 'plain');
-  for (const pz of [2.5, 5.2, 8.0]) {
-    for (const px of [-1.9, 1.9]) {
-      addCylinder(g, 0.22, 0.26, 3.2, px, -0.75, pz, 0x5c4232, 8, 0.9);
-      addCylinder(g, 0.16, 0.16, 0.65, px, 1.1, pz, 0x334155, 8, 0.5, 'metal');
+  // Long timber pier deck extending out over water (+Z side)
+  addBox(g, 4.8, 0.34, 10.6, 0, 0.62, 5.9, 0x8c5a38, 0.88, 'plain');
+  // Darker wooden plank trim borders along pier edges
+  addBox(g, 0.32, 0.38, 10.6, -2.25, 0.64, 5.9, 0x5c3a21, 0.9, 'plain');
+  addBox(g, 0.32, 0.38, 10.6, 2.25, 0.64, 5.9, 0x5c3a21, 0.9, 'plain');
+
+  // Heavy timber pilings & nautical white safety railings + mooring bollards
+  for (const pz of [1.6, 4.0, 6.4, 8.8, 10.7]) {
+    for (const px of [-2.05, 2.05]) {
+      addCylinder(g, 0.22, 0.26, 3.4, px, -0.95, pz, 0x4a3525, 8, 0.92);
+      // Yellow mooring cleat bollard on deck edge
+      addCylinder(g, 0.14, 0.18, 0.42, px, 0.98, pz, 0xf59e0b, 8, 0.45, 'metal');
+    }
+    // Cross-bracing timber beam beneath deck
+    addBox(g, 4.4, 0.24, 0.26, 0, 0.32, pz, 0x5c3a21, 0.9);
+  }
+  // White side railings along the walkway
+  for (const side of [-1, 1] as const) {
+    addBox(g, 0.08, 0.08, 9.4, side * 2.28, 1.42, 5.9, 0xf1f5f9, 0.5, 'metal');
+    addBox(g, 0.06, 0.06, 9.4, side * 2.28, 1.08, 5.9, 0xe2e8f0, 0.5, 'metal');
+    for (const pz of [1.6, 3.6, 5.6, 7.6, 9.6, 10.6]) {
+      addBox(g, 0.08, 0.72, 0.08, side * 2.28, 1.12, pz, 0xf1f5f9, 0.5, 'metal');
     }
   }
-  // Pier end canopy & warning beacon lamp
-  addBox(g, 3.6, 0.2, 1.8, 0, 2.6, 7.6, 0x0ea5e9, 0.5, 'metal');
-  addBox(g, 0.2, 1.8, 0.2, -1.6, 1.65, 7.6, 0x334155, 0.5, 'metal');
-  addBox(g, 0.2, 1.8, 0.2, 1.6, 1.65, 7.6, 0x334155, 0.5, 'metal');
-  addBox(g, 0.35, 0.35, 0.35, 0, 2.85, 8.6, 0xfbbf24, 0.25, 'lamp');
+  // Orange lifebuoy rings mounted on side railings
+  for (const bz of [4.6, 8.6]) {
+    addCylinder(g, 0.34, 0.34, 0.12, -2.36, 1.18, bz, 0xf97316, 12, 0.5).rotation.z = Math.PI / 2;
+  }
+
+  // Covered passenger boarding shelter arcade along mid-pier
+  for (const pz of [2.2, 4.6, 7.0]) {
+    addCylinder(g, 0.1, 0.12, 2.1, -1.65, 1.75, pz, 0x334155, 8, 0.45, 'metal');
+    addCylinder(g, 0.1, 0.12, 2.1, 1.65, 1.75, pz, 0x334155, 8, 0.45, 'metal');
+  }
+  addBox(g, 3.8, 0.16, 5.4, 0, 2.86, 4.6, 0xe0f2fe, 0.35, 'metal');
+  addBox(g, 3.9, 0.1, 0.22, 0, 2.86, 1.9, 0x0e7490, 0.45, 'metal');
+  addBox(g, 3.9, 0.1, 0.22, 0, 2.86, 7.3, 0x0e7490, 0.45, 'metal');
+
+  // Floating steel docking pontoon & black rubber fenders on starboard (+X) side for ferries
+  addBox(g, 2.2, 0.42, 4.8, 3.65, 0.18, 7.6, 0x475569, 0.65, 'metal');
+  addBox(g, 0.32, 0.48, 4.6, 4.78, 0.22, 7.6, 0x1e293b, 0.85, 'plain');
+  // Sloped steel boarding gangway connecting pier to pontoon
+  const gangway = addBox(g, 1.5, 0.12, 1.6, 2.65, 0.46, 7.6, 0x94a3b8, 0.55, 'metal');
+  gangway.rotation.z = -0.26;
+
+  // Pier tip harbor navigation beacon post + warm dock lanterns
+  addCylinder(g, 0.12, 0.16, 2.4, 0, 1.95, 10.75, 0xf8fafc, 8, 0.45, 'metal');
+  addCylinder(g, 0.14, 0.14, 0.45, 0, 2.55, 10.75, 0xef4444, 8, 0.45, 'metal');
+  addBox(g, 0.36, 0.36, 0.36, 0, 3.25, 10.75, 0x22c55e, 0.2, 'lamp');
+  for (const lz of [3.2, 7.6]) {
+    addCylinder(g, 0.06, 0.08, 1.8, -2.05, 1.68, lz, 0x334155, 6, 0.5, 'metal');
+    addBox(g, 0.24, 0.26, 0.24, -2.05, 2.65, lz, 0xfef08a, 0.2, 'lamp');
+  }
 
   return g;
 }
 
 function buildHelipad(): THREE.Group {
   const g = new THREE.Group();
-  addPlinth(g, 8.4, 8.4);
+  addBox(g, 8.54, 1, 8.54, 0, -0.58, 0, 0x787166, 0.95).name = 'padFoundation';
+  addBox(g, 8.4, 0.24, 8.4, 0, -0.04, 0, PALETTE.plinthStone, 0.92, 'stone');
 
   // Raised octagonal helipad deck with crisp yellow H marking
   addCylinder(g, 3.65, 3.85, 0.32, 0, 0.22, 0, 0x3f4650, 8, 0.88, 'stone');
@@ -877,17 +1063,32 @@ function buildHelipad(): THREE.Group {
 
 function buildAirport(): THREE.Group {
   const g = new THREE.Group();
+  // Full-length foundation skirt covering both the 34m runway and terminal plinth
+  const foundation = new THREE.Group();
+  foundation.name = 'padFoundation';
+  addBox(foundation, 17.4, 1, 17.4, 0, 0, 0, 0x64748b, 0.95);
+  addBox(foundation, 8.2, 1, 35.0, -3.8, 0, 0, 0x64748b, 0.95);
+  foundation.position.y = -0.58;
+  g.add(foundation);
+
   addPlinth(g, 17.0, 17.0);
 
-  // Asphalt runway & center dashed markings along Z axis
-  addBox(g, 6.2, 0.24, 15.8, -3.8, 0.18, 0, 0x333840, 0.92, 'plain');
-  for (let rz = -6.0; rz <= 6.0; rz += 2.4) {
-    addBox(g, 0.32, 0.05, 1.25, -3.8, 0.31, rz, 0xf8fafc, 0.7);
+  // Extended asphalt runway & concrete shoulders along full 34m length
+  addBox(g, 8.0, 0.2, 34.8, -3.8, 0.08, 0, 0x64748b, 0.92, 'stone');
+  addBox(g, 6.8, 0.24, 34.0, -3.8, 0.18, 0, 0x333840, 0.92, 'plain');
+  for (let rz = -14.0; rz <= 14.0; rz += 2.8) {
+    addBox(g, 0.34, 0.05, 1.45, -3.8, 0.31, rz, 0xf8fafc, 0.7);
   }
-  // Runway edge approach lights
-  for (let rz = -7.0; rz <= 7.0; rz += 3.5) {
-    addCylinder(g, 0.12, 0.14, 0.24, -6.65, 0.24, rz, 0x38bdf8, 6, 0.3, 'lamp');
-    addCylinder(g, 0.12, 0.14, 0.24, -0.95, 0.24, rz, 0xfbbf24, 6, 0.3, 'lamp');
+  // Piano-key threshold markings at both runway ends
+  for (const endZ of [-15.8, 15.8]) {
+    for (const tx of [-5.8, -4.8, -2.8, -1.8]) {
+      addBox(g, 0.42, 0.05, 1.8, tx, 0.31, endZ, 0xf8fafc, 0.65);
+    }
+  }
+  // Runway edge approach lights along the full 34m runway
+  for (let rz = -15.0; rz <= 15.0; rz += 3.75) {
+    addCylinder(g, 0.12, 0.14, 0.24, -7.1, 0.26, rz, 0x38bdf8, 6, 0.3, 'lamp');
+    addCylinder(g, 0.12, 0.14, 0.24, -0.5, 0.26, rz, 0xfbbf24, 6, 0.3, 'lamp');
   }
 
   // Apron helipad next to terminal
@@ -1006,26 +1207,272 @@ function buildHospital(): THREE.Group {
 
 function buildStadium(): THREE.Group {
   const g = new THREE.Group();
-  addPlinth(g, 14.2, 14.2);
+  addPlinth(g, 14.4, 15.2);
 
-  // Outer stepped arena bowl + lush green pitch + white field lines
-  addCylinder(g, 6.6, 5.8, 3.2, 0, 1.72, 0, 0xd8d2c5, 16, 0.82, 'wall');
-  addCylinder(g, 6.9, 6.6, 0.45, 0, 3.45, 0, 0x0ea5e9, 16, 0.55, 'metal');
-  addCylinder(g, 4.9, 4.9, 0.4, 0, 0.3, 0, 0x4ca854, 16, 0.9);
-  addBox(g, 4.4, 0.05, 6.2, 0, 0.52, 0, 0x62be63, 0.9);
-  addBox(g, 4.6, 0.06, 0.14, 0, 0.55, 0, 0xf8fafc, 0.7);
-  addCylinder(g, 1.0, 1.0, 0.06, 0, 0.55, 0, 0xf8fafc, 16, 0.7);
+  // 1) Terracotta-red oval athletic running track surrounding the open-air pitch
+  const trackOuter = addCylinder(g, 5.05, 5.05, 0.18, 0, 0.18, 0, 0xc85a3a, 28, 0.88);
+  trackOuter.scale.set(0.96, 1, 1.12);
+  const trackLine = addCylinder(g, 4.55, 4.55, 0.19, 0, 0.19, 0, 0xf8fafc, 28, 0.7);
+  trackLine.scale.set(0.96, 1, 1.12);
 
-  // Four glowing stadium floodlight towers
-  for (const [fx, fz] of [
-    [-4.8, -4.8],
-    [4.8, -4.8],
-    [-4.8, 4.8],
-    [4.8, 4.8],
-  ] as const) {
-    addCylinder(g, 0.16, 0.22, 6.2, fx, 3.2, fz, 0x475569, 8, 0.55, 'metal');
-    addBox(g, 1.1, 0.55, 0.35, fx, 6.35, fz, 0xfef08a, 0.2, 'lamp').lookAt(0, 1, 0);
+  // 2) Lush striped emerald soccer pitch in the open center
+  const turfBase = addCylinder(g, 4.46, 4.46, 0.21, 0, 0.21, 0, 0x389844, 28, 0.9);
+  turfBase.scale.set(0.96, 1, 1.12);
+  // Alternating mowed grass stripes
+  for (let i = -3; i <= 3; i += 2) {
+    addBox(g, 5.2, 0.03, 0.95, 0, 0.33, i * 0.95, 0x4cb556, 0.9);
   }
+  // Crisp white pitch markings (touchlines, halfway line, center circle, penalty boxes & goals)
+  const lineY = 0.355;
+  addBox(g, 5.0, 0.025, 0.1, 0, lineY, 0, 0xf8fafc, 0.7); // halfway line
+  addBox(g, 5.0, 0.025, 0.1, 0, lineY, -3.6, 0xf8fafc, 0.7); // north endline
+  addBox(g, 5.0, 0.025, 0.1, 0, lineY, 3.6, 0xf8fafc, 0.7); // south endline
+  addBox(g, 0.1, 0.025, 7.2, -2.5, lineY, 0, 0xf8fafc, 0.7); // west touchline
+  addBox(g, 0.1, 0.025, 7.2, 2.5, lineY, 0, 0xf8fafc, 0.7); // east touchline
+  // Center circle ring
+  addCylinder(g, 0.92, 0.92, 0.025, 0, lineY, 0, 0xf8fafc, 20, 0.7);
+  addCylinder(g, 0.8, 0.8, 0.028, 0, lineY + 0.002, 0, 0x389844, 20, 0.9);
+  // Penalty boxes & goalposts at North and South ends
+  for (const dir of [-1, 1] as const) {
+    addBox(g, 2.4, 0.025, 0.09, 0, lineY, dir * 2.5, 0xf8fafc, 0.7);
+    addBox(g, 0.09, 0.025, 1.1, -1.2, lineY, dir * 3.05, 0xf8fafc, 0.7);
+    addBox(g, 0.09, 0.025, 1.1, 1.2, lineY, dir * 3.05, 0xf8fafc, 0.7);
+    // White goal crossbar & posts
+    addBox(g, 1.2, 0.07, 0.07, 0, 0.85, dir * 3.65, 0xffffff, 0.4, 'metal');
+    addBox(g, 0.07, 0.52, 0.07, -0.6, 0.6, dir * 3.65, 0xffffff, 0.4, 'metal');
+    addBox(g, 0.07, 0.52, 0.07, 0.6, 0.6, dir * 3.65, 0xffffff, 0.4, 'metal');
+  }
+
+  // 3) Open-air hollow oval grandstand bowl (24 radial segments with 3 stepped colorful seating tiers)
+  const segCount = 24;
+  const rxInner = 4.95;
+  const rzInner = 5.75;
+  const tierSpecs = [
+    { dr: 0.35, h: 0.85, w: 0.65, color: 0x2563eb }, // Lower blue bowl
+    { dr: 0.95, h: 1.55, w: 0.72, color: 0x3b82f6 }, // Mid sky-blue bowl
+    { dr: 1.55, h: 2.35, w: 0.78, color: 0xdc2626 }, // Upper crimson accent tier
+  ];
+
+  for (let i = 0; i < segCount; i++) {
+    const theta = (i / segCount) * Math.PI * 2;
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    const rotY = Math.atan2(cos * rzInner, -sin * rxInner);
+
+    // Stepped inner seating tiers
+    for (const tier of tierSpecs) {
+      const px = cos * (rxInner + tier.dr);
+      const pz = sin * (rzInner + tier.dr);
+      const segLen = 1.78 + tier.dr * 0.22;
+      const seat = addBox(g, tier.w, tier.h, segLen, px, tier.h * 0.5 + 0.12, pz, tier.color, 0.72);
+      seat.rotation.y = rotY;
+    }
+
+    // Outer architectural concrete facade wall + ribbed buttress fin
+    const ox = cos * (rxInner + 2.02);
+    const oz = sin * (rzInner + 2.02);
+    const wall = addBox(g, 0.48, 2.95, 2.28, ox, 1.6, oz, 0xe8e4dc, 0.82, 'wall');
+    wall.rotation.y = rotY;
+    if (i % 2 === 0) {
+      const fin = addBox(g, 0.36, 3.15, 0.24, cos * (rxInner + 2.3), 1.68, sin * (rzInner + 2.3), 0xcbd5e1, 0.6, 'metal');
+      fin.rotation.y = rotY;
+    }
+
+    // Cantilevered sleek white-steel arched roof canopies over West (-X) and East (+X) main grandstands
+    if (Math.abs(cos) > 0.42) {
+      const roofX = cos * (rxInner + 1.15);
+      const roofZ = sin * (rzInner + 1.15);
+      const canopy = addBox(g, 2.45, 0.16, 2.32, roofX, 3.52, roofZ, 0xf8fafc, 0.35, 'metal');
+      canopy.rotation.y = rotY;
+      // Subtle blue accent fascia along inner canopy edge
+      const trim = addBox(g, 0.18, 0.22, 2.32, cos * (rxInner - 0.02), 3.46, sin * (rzInner - 0.02), 0x0284c7, 0.45, 'metal');
+      trim.rotation.y = rotY;
+    }
+  }
+
+  // 4) Giant glowing stadium Jumbotron scoreboard at the North end (-Z)
+  addBox(g, 0.24, 2.2, 0.24, -1.45, 3.6, -7.25, 0x334155, 0.5, 'metal');
+  addBox(g, 0.24, 2.2, 0.24, 1.45, 3.6, -7.25, 0x334155, 0.5, 'metal');
+  addBox(g, 3.6, 1.7, 0.34, 0, 4.45, -7.2, 0x1e293b, 0.45, 'metal');
+  addBox(g, 3.25, 1.35, 0.08, 0, 4.45, -7.0, 0x38bdf8, 0.2, 'lamp');
+
+  // 5) Four tall angled stadium floodlight towers at the corners
+  for (const [fx, fz] of [
+    [-5.4, -6.1],
+    [5.4, -6.1],
+    [-5.4, 6.1],
+    [5.4, 6.1],
+  ] as const) {
+    addCylinder(g, 0.14, 0.24, 6.8, fx, 3.5, fz, 0x475569, 8, 0.5, 'metal');
+    const lampBank = addBox(g, 1.45, 0.62, 0.28, fx, 6.95, fz, 0xfef9c3, 0.18, 'lamp');
+    lampBank.lookAt(0, 0.8, 0);
+  }
+
+  return g;
+}
+
+function buildDome(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 15.4, 15.4);
+
+  // Monumental oval concrete concourse base + stepped entrance
+  addCylinder(g, 7.1, 7.5, 1.4, 0, 0.82, 0, 0xe2ddd4, 24, 0.82, 'wall');
+  addCylinder(g, 6.7, 7.0, 1.5, 0, 2.25, 0, 0xcbd5e1, 24, 0.65, 'wall');
+  addBox(g, 4.6, 0.55, 1.6, 0, 0.4, 6.8, 0xd6d3cd, 0.85, 'stone');
+
+  // Glowing wraparound LED marquee band (changes color & pulse per active event)
+  const ledMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 0.75,
+    roughness: 0.25,
+    metalness: 0.2,
+  });
+  const ledBand = new THREE.Mesh(
+    new THREE.CylinderGeometry(6.88, 6.95, 0.48, 32, 1, true),
+    ledMat,
+  );
+  ledBand.position.set(0, 2.55, 0);
+  g.add(ledBand);
+
+  // Sleek silver-titanium elliptical dome roof shell
+  const domeShellMat = new THREE.MeshStandardMaterial({
+    color: 0xf1f5f9,
+    emissive: 0x1e293b,
+    emissiveIntensity: 0.08,
+    roughness: 0.28,
+    metalness: 0.48,
+  });
+  const domeShell = new THREE.Mesh(
+    new THREE.SphereGeometry(6.75, 32, 18, 0, Math.PI * 2, 0, Math.PI * 0.5),
+    domeShellMat,
+  );
+  domeShell.scale.set(1.06, 0.64, 0.94);
+  domeShell.position.set(0, 2.85, 0);
+  domeShell.castShadow = true;
+  domeShell.receiveShadow = true;
+  g.add(domeShell);
+
+  // Structural titanium roof arches
+  const archMat = getMat(0x64748b, 0.35, 0.65, 'metal');
+  for (let i = 0; i < 4; i++) {
+    const arch = new THREE.Mesh(
+      new THREE.TorusGeometry(6.82, 0.14, 8, 32, Math.PI),
+      archMat,
+    );
+    arch.scale.set(1.06, 0.65, 1.0);
+    arch.position.set(0, 2.86, 0);
+    arch.rotation.y = (i * Math.PI) / 4;
+    g.add(arch);
+  }
+
+  // Skylight crown ring
+  const crown = new THREE.Mesh(
+    new THREE.TorusGeometry(1.75, 0.16, 10, 24),
+    ledMat,
+  );
+  crown.rotation.x = Math.PI / 2;
+  crown.position.set(0, 7.12, 0);
+  g.add(crown);
+
+  // --- Event Animation 1: Concert rotating neon searchlight beams ---
+  const concertBeams = new THREE.Group();
+  const beamGeo = new THREE.ConeGeometry(1.35, 14.5, 12, 1, true);
+  beamGeo.translate(0, 7.25, 0);
+  const beamColors = [0xec4899, 0xa855f7, 0x22d3ee, 0xf43f5e];
+  for (let i = 0; i < 4; i++) {
+    const ang = (i * Math.PI) / 2;
+    const pivot = new THREE.Group();
+    pivot.position.set(Math.cos(ang) * 5.2, 3.2, Math.sin(ang) * 5.2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: beamColors[i],
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const cone = new THREE.Mesh(beamGeo, mat);
+    cone.rotation.z = 0.28;
+    pivot.add(cone);
+    concertBeams.add(pivot);
+  }
+  concertBeams.visible = false;
+  g.add(concertBeams);
+
+  // --- Event Animation 2: Baseball Championship celebratory fireworks ---
+  const fireworks = new THREE.Group();
+  const sparkGeo = new THREE.SphereGeometry(0.24, 6, 6);
+  const fwColors = [0xfef08a, 0xfb7185, 0x38bdf8, 0x4ade80];
+  for (let c = 0; c < 3; c++) {
+    const burst = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({ color: fwColors[c % fwColors.length] });
+    for (let s = 0; s < 10; s++) {
+      const spark = new THREE.Mesh(sparkGeo, mat);
+      const phi = (s / 10) * Math.PI * 2;
+      const elev = ((s % 3) - 1) * 0.65;
+      spark.userData = {
+        dx: Math.cos(phi) * Math.cos(elev),
+        dy: Math.sin(elev),
+        dz: Math.sin(phi) * Math.cos(elev),
+      };
+      burst.add(spark);
+    }
+    fireworks.add(burst);
+  }
+  fireworks.visible = false;
+  g.add(fireworks);
+
+  // --- Event Animation 3: Esports holographic energy crystal & rising rings ---
+  const esportsHolo = new THREE.Group();
+  const holoMat = new THREE.MeshBasicMaterial({
+    color: 0x00f5ff,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.85,
+  });
+  const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(1.75, 0), holoMat);
+  crystal.position.set(0, 10.2, 0);
+  crystal.name = 'esportsCrystal';
+  esportsHolo.add(crystal);
+  for (let r = 0; r < 3; r++) {
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(4.2, 0.1, 8, 32),
+      new THREE.MeshBasicMaterial({
+        color: r % 2 === 0 ? 0x38bdf8 : 0x818cf8,
+        transparent: true,
+        opacity: 0.72,
+      }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.name = `esportsRing_${r}`;
+    esportsHolo.add(ring);
+  }
+  esportsHolo.visible = false;
+  g.add(esportsHolo);
+
+  // --- Event Animation 4: Tech Expo orbiting light drones ---
+  const expoDrones = new THREE.Group();
+  const droneGeo = new THREE.SphereGeometry(0.32, 10, 8);
+  const droneCols = [0xfbbf24, 0x2dd4bf, 0xfde047, 0x38bdf8, 0xfb923c, 0x34d399];
+  for (let i = 0; i < 6; i++) {
+    const drone = new THREE.Mesh(
+      droneGeo,
+      new THREE.MeshBasicMaterial({ color: droneCols[i] }),
+    );
+    expoDrones.add(drone);
+  }
+  expoDrones.visible = false;
+  g.add(expoDrones);
+
+  g.userData.domeAnim = {
+    ledMat,
+    domeShellMat,
+    concertBeams,
+    fireworks,
+    esportsHolo,
+    expoDrones,
+  };
 
   return g;
 }
@@ -1248,6 +1695,270 @@ function buildCableCarStation(): THREE.Group {
   return g;
 }
 
+function buildLighthouse(): THREE.Group {
+  const g = new THREE.Group();
+
+  // Octagonal coastal stone terrace & rocky breakwater plinth
+  addCylinder(g, 3.6, 4.1, 1.35, 0, 0.675, 0, 0x64748b, 8, 0.88, 'stone');
+  addCylinder(g, 2.85, 3.25, 0.55, 0, 1.62, 0, 0x94a3b8, 8, 0.82, 'stone');
+
+  // Small white keeper's cottage beside the tower base
+  addBox(g, 2.5, 1.7, 2.1, 2.05, 1.75, 0.9, 0xf8fafc, 0.78, 'wall');
+  const cottageRoof = new THREE.Mesh(
+    new THREE.ConeGeometry(1.95, 0.95, 4),
+    getMat(0xb91c1c, 0.65, 0.15, 'roof'),
+  );
+  cottageRoof.rotation.y = Math.PI / 4;
+  cottageRoof.position.set(2.05, 3.05, 0.9);
+  cottageRoof.castShadow = true;
+  cottageRoof.receiveShadow = true;
+  g.add(cottageRoof);
+  addBox(g, 0.52, 0.52, 0.08, 2.05, 1.9, 1.96, 0xfef08a, 0.2, 'windowCom');
+
+  // Tapered classic red-and-white banded lighthouse tower (total ~16.5m)
+  const bands: Array<{ y0: number; y1: number; rBot: number; rTop: number; color: number }> = [
+    { y0: 1.85, y1: 4.35, rBot: 1.78, rTop: 1.56, color: 0xf8fafc },
+    { y0: 4.35, y1: 6.75, rBot: 1.56, rTop: 1.38, color: 0xdc2626 },
+    { y0: 6.75, y1: 9.15, rBot: 1.38, rTop: 1.22, color: 0xf8fafc },
+    { y0: 9.15, y1: 11.45, rBot: 1.22, rTop: 1.08, color: 0xdc2626 },
+    { y0: 11.45, y1: 13.35, rBot: 1.08, rTop: 0.98, color: 0xf8fafc },
+  ];
+  for (const band of bands) {
+    const h = band.y1 - band.y0;
+    addCylinder(g, band.rTop, band.rBot, h, 0, band.y0 + h * 0.5, 0, band.color, 18, 0.68, 'wall');
+  }
+
+  // Dark-iron observation gallery deck & safety railing
+  addCylinder(g, 1.52, 1.15, 0.34, 0, 13.52, 0, 0x1e293b, 18, 0.5, 'metal');
+  addCylinder(g, 1.52, 1.52, 0.14, 0, 14.12, 0, 0x334155, 18, 0.5, 'metal');
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    addCylinder(g, 0.045, 0.045, 0.55, Math.cos(a) * 1.44, 13.86, Math.sin(a) * 1.44, 0x334155, 6, 0.5, 'metal');
+  }
+
+  // Glass lantern room + warm glowing Fresnel lens core
+  addCylinder(g, 0.92, 0.92, 1.35, 0, 14.36, 0, 0xe0f2fe, 16, 0.15, 'windowCom');
+  const coreMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(0.46, 14, 10),
+    new THREE.MeshBasicMaterial({ color: 0xfef08a }),
+  );
+  coreMesh.position.set(0, 14.38, 0);
+  g.add(coreMesh);
+
+  // Red cupola dome & lightning finial
+  const cupola = new THREE.Mesh(
+    new THREE.SphereGeometry(0.98, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+    getMat(0xb91c1c, 0.45, 0.25, 'metal'),
+  );
+  cupola.position.set(0, 15.02, 0);
+  cupola.castShadow = true;
+  g.add(cupola);
+  addCylinder(g, 0.05, 0.12, 1.1, 0, 16.05, 0, 0x1e293b, 8, 0.4, 'metal');
+
+  // Rotating dual volumetric light beams (spun automatically by ServiceRenderer yRotors)
+  const beaconPivot = new THREE.Group();
+  beaconPivot.position.set(0, 14.38, 0);
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: 0xfef08a,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  for (const dir of [-1, 1] as const) {
+    const beamGeo = new THREE.ConeGeometry(2.6, 20, 14, 1, true);
+    beamGeo.rotateZ((Math.PI / 2) * dir);
+    beamGeo.translate(dir * 10.2, 0, 0);
+    const beam = new THREE.Mesh(beamGeo, beamMat);
+    beaconPivot.add(beam);
+  }
+  g.add(beaconPivot);
+  g.userData.yRotors = [beaconPivot];
+
+  return g;
+}
+
+function buildAirportRunway(): THREE.Group {
+  const g = new THREE.Group();
+  // Deep adaptive concrete foundation skirt under the entire 60m runway + side taxiway stub
+  const foundation = new THREE.Group();
+  foundation.name = 'padFoundation';
+  addBox(foundation, 14.0, 1, 60.6, 0, 0, 0, 0x64748b, 0.95);
+  addBox(foundation, 7.4, 1, 6.8, 8.2, 0, 0, 0x64748b, 0.95);
+  foundation.position.y = -0.58;
+  g.add(foundation);
+
+  // Full-length 60m international runway with concrete shoulders & taxiway stub
+  addBox(g, 13.8, 0.24, 60.2, 0, 0.08, 0, 0x64748b, 0.92, 'stone');
+  addBox(g, 10.6, 0.28, 58.0, 0, 0.17, 0, 0x2c313a, 0.92, 'plain');
+
+  // Side taxiway connector leading to custom terminal/apron
+  addBox(g, 7.2, 0.24, 6.4, 8.2, 0.14, 0, 0x3b4250, 0.9, 'plain');
+  addBox(g, 6.4, 0.05, 0.26, 7.6, 0.28, 0, 0xfacc15, 0.5);
+
+  // Crisp side edge lines running the entire 58m length
+  for (const edgeX of [-4.85, 4.85]) {
+    addBox(g, 0.22, 0.05, 56.6, edgeX, 0.32, 0, 0xf8fafc, 0.6);
+  }
+  // Dashed white centerline along entire 58m length
+  for (let rz = -22.5; rz <= 22.5; rz += 3.6) {
+    addBox(g, 0.4, 0.05, 2.0, 0, 0.32, rz, 0xf8fafc, 0.65);
+  }
+  // White threshold piano keys, blast-pad chevrons & touchdown zone bars at both ends
+  for (const endSign of [-1, 1]) {
+    const threshZ = endSign * 26.5;
+    for (const tx of [-3.6, -2.6, -1.6, 1.6, 2.6, 3.6]) {
+      addBox(g, 0.5, 0.05, 2.8, tx, 0.32, threshZ, 0xf8fafc, 0.6);
+    }
+    // Yellow blast-pad chevron strips
+    addBox(g, 9.0, 0.05, 0.45, 0, 0.32, endSign * 28.6, 0xfacc15, 0.5);
+    // Touchdown aim blocks
+    for (const tx of [-2.4, 2.4]) {
+      addBox(g, 1.15, 0.05, 3.4, tx, 0.32, endSign * 18.0, 0xf8fafc, 0.65);
+    }
+  }
+  // Runway edge guide lights & end approach lights along both sides
+  for (let rz = -27.5; rz <= 27.5; rz += 5.0) {
+    for (const lx of [-5.55, 5.55]) {
+      addCylinder(g, 0.14, 0.16, 0.38, lx, 0.34, rz, 0x38bdf8, 8, 0.2, 'lamp');
+    }
+  }
+  for (const endSign of [-1, 1]) {
+    for (const lx of [-3.2, -1.6, 0, 1.6, 3.2]) {
+      addCylinder(g, 0.14, 0.16, 0.34, lx, 0.32, endSign * 29.4, endSign < 0 ? 0x22c55e : 0xef4444, 8, 0.2, 'lamp');
+    }
+  }
+  return g;
+}
+
+function buildAirportTerminal(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 17.4, 15.0);
+
+  // Main curved-roof international concourse hall
+  addBox(g, 15.2, 4.8, 7.6, 0, 2.6, 1.6, 0xe2e8f0, 0.45, 'wall');
+  addBox(g, 15.6, 3.2, 0.22, 0, 2.5, 5.45, 0x38bdf8, 0.2, 'windowCom');
+  addBox(g, 15.6, 3.2, 0.22, 0, 2.5, -2.25, 0x38bdf8, 0.2, 'windowCom');
+  // Sleek cantilevered canopy roof + skylight ribs
+  addBox(g, 16.4, 0.45, 9.6, 0, 5.2, 1.8, 0xf8fafc, 0.35, 'metal');
+  for (let rx = -6.0; rx <= 6.0; rx += 3.0) {
+    addBox(g, 0.35, 0.55, 8.8, rx, 5.55, 1.6, 0x0284c7, 0.4, 'metal');
+  }
+  // Departure drop-off curb awning on +Z road side
+  addBox(g, 11.2, 0.24, 2.6, 0, 3.2, 6.2, 0x0ea5e9, 0.35, 'metal');
+
+  // Twin telescopic boarding jetways extending toward the tarmac (-Z side)
+  for (const jx of [-4.4, 4.4]) {
+    addBox(g, 1.45, 1.55, 5.4, jx, 2.5, -4.6, 0xcbd5e1, 0.45, 'metal');
+    addBox(g, 1.6, 1.7, 1.2, jx, 2.5, -7.2, 0x1e293b, 0.4, 'metal');
+    addCylinder(g, 0.26, 0.3, 1.9, jx, 1.0, -6.2, 0x475569, 8, 0.6, 'metal');
+  }
+
+  return g;
+}
+
+function buildAirportTower(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 8.2, 8.2);
+
+  // Operations base building
+  addBox(g, 6.4, 2.6, 6.4, 0, 1.5, 0, 0xe2e8f0, 0.65, 'wall');
+  addBox(g, 4.2, 1.2, 0.2, 0, 1.5, 3.25, 0x38bdf8, 0.25, 'windowCom');
+
+  // Tall tapered concrete ATC shaft (14.5m tall!)
+  addCylinder(g, 1.55, 2.1, 10.6, 0, 7.6, 0, 0xf1f5f9, 12, 0.72, 'wall');
+  // Cantilevered 360-degree panoramic tinted glass control cab
+  addCylinder(g, 3.0, 2.0, 1.6, 0, 13.4, 0, 0xcbd5e1, 12, 0.45, 'metal');
+  addCylinder(g, 3.25, 2.95, 1.85, 0, 14.95, 0, 0x0f766e, 12, 0.18);
+  addCylinder(g, 3.5, 3.35, 0.42, 0, 16.05, 0, 0xf8fafc, 12, 0.38, 'metal');
+
+  // Rotating ATC rooftop radar bar + red aviation warning beacon
+  const radarPivot = new THREE.Group();
+  radarPivot.position.set(0, 16.9, 0);
+  addCylinder(radarPivot, 0.16, 0.2, 1.1, 0, -0.2, 0, 0x475569, 8, 0.5, 'metal');
+  addBox(radarPivot, 2.9, 0.55, 0.22, 0, 0.35, 0, 0xf8fafc, 0.35, 'metal');
+  addBox(radarPivot, 2.9, 0.18, 0.28, 0, 0.35, 0, 0xef4444, 0.4);
+  g.add(radarPivot);
+
+  addCylinder(g, 0.2, 0.2, 0.4, 1.8, 16.45, 0, 0xef4444, 10, 0.2);
+  g.userData.yRotors = [radarPivot];
+  return g;
+}
+
+function buildParkingLot(): THREE.Group {
+  const g = new THREE.Group();
+  // Wide asphalt surface lot with concrete perimeter curbs
+  addPlinth(g, 11.4, 11.4);
+  addBox(g, 10.6, 0.08, 10.6, 0, 0.16, 0, 0x334155, 0.92);
+
+  // White painted parking bay lines (two facing rows)
+  for (const rz of [-3.4, 3.4]) {
+    for (let i = -2; i <= 2; i++) {
+      addBox(g, 0.12, 0.03, 2.6, i * 1.9, 0.21, rz, 0xf8fafc, 0.6);
+    }
+  }
+  // Center drive aisle dashed guideline
+  for (const lx of [-3.2, 0, 3.2]) {
+    addBox(g, 1.5, 0.03, 0.12, lx, 0.21, 0, 0xfacc15, 0.6);
+  }
+
+  // Entry toll booth + striped barrier arm + blue "P" sign
+  addBox(g, 1.35, 1.8, 1.35, -4.3, 1.05, 4.4, 0xe2e8f0, 0.65, 'wall');
+  addBox(g, 1.5, 0.18, 1.5, -4.3, 2.0, 4.4, 0x0284c7, 0.45, 'metal');
+  addBox(g, 2.2, 0.1, 0.1, -2.5, 0.95, 4.5, 0xef4444, 0.5);
+  addCylinder(g, 0.1, 0.1, 2.8, 4.5, 1.5, 4.5, 0x475569, 8, 0.5, 'metal');
+  addBox(g, 1.15, 1.15, 0.14, 4.5, 2.95, 4.5, 0x2563eb, 0.35);
+
+  // Perimeter light poles
+  for (const [lx, lz] of [
+    [-4.8, -4.8],
+    [4.8, -4.8],
+  ]) {
+    addCylinder(g, 0.09, 0.11, 3.8, lx, 2.0, lz, 0x475569, 8, 0.5, 'metal');
+    addBox(g, 0.55, 0.16, 0.35, lx, 3.9, lz, 0xfef08a, 0.25);
+  }
+
+  return g;
+}
+
+function buildParkingGarage(): THREE.Group {
+  const g = new THREE.Group();
+  addPlinth(g, 10.6, 10.6);
+
+  // 4-story open-deck reinforced concrete multi-story parking garage
+  const floors = 4;
+  const floorH = 2.05;
+  for (let f = 0; f < floors; f++) {
+    const yBase = 0.2 + f * floorH;
+    // Floor slab + perimeter safety parapet wall
+    addBox(g, 9.8, 0.28, 9.4, 0, yBase + 0.14, 0, 0xcbd5e1, 0.84, 'stone');
+    addBox(g, 9.8, 0.68, 0.24, 0, yBase + 0.62, 4.6, 0x94a3b8, 0.82, 'stone');
+    addBox(g, 9.8, 0.68, 0.24, 0, yBase + 0.62, -4.6, 0x94a3b8, 0.82, 'stone');
+    addBox(g, 0.24, 0.68, 9.4, -4.78, yBase + 0.62, 0, 0x94a3b8, 0.82, 'stone');
+    addBox(g, 0.24, 0.68, 9.4, 4.78, yBase + 0.62, 0, 0x94a3b8, 0.82, 'stone');
+
+    // Structural perimeter columns
+    if (f < floors - 1) {
+      for (const cx of [-4.5, -1.5, 1.5, 4.5]) {
+        for (const cz of [-4.3, 4.3]) {
+          addBox(g, 0.36, floorH, 0.36, cx, yBase + floorH * 0.5, cz, 0xe2e8f0, 0.82, 'stone');
+        }
+      }
+      // Interior sloped ramp connecting decks
+      const ramp = addBox(g, 2.2, 0.2, 4.4, 0, yBase + floorH * 0.55, 0, 0x475569, 0.9);
+      ramp.rotation.x = f % 2 === 0 ? 0.38 : -0.38;
+    }
+  }
+
+  // Stairwell & elevator glass core tower on corner + iconic glowing blue "P" roof sign
+  const topY = 0.2 + (floors - 1) * floorH;
+  addBox(g, 2.3, floors * floorH + 1.4, 2.3, -3.7, (floors * floorH + 1.4) * 0.5 + 0.15, -3.5, 0x334155, 0.45, 'windowCom');
+  addBox(g, 2.6, 1.5, 0.32, 0, topY + 1.65, 4.55, 0x2563eb, 0.3);
+  addBox(g, 1.6, 0.8, 0.36, 0, topY + 1.65, 4.57, 0xf8fafc, 0.4);
+
+  return g;
+}
+
 export function createCivicMesh(type: ServiceType): THREE.Group {
   switch (type) {
     case 'power':
@@ -1268,20 +1979,37 @@ export function createCivicMesh(type: ServiceType): THREE.Group {
       return buildDesalinationPlant();
     case 'water_well':
       return buildWaterWell();
+    case 'moisture_collector':
+      return buildMoistureCollector();
     case 'incinerator':
       return buildIncinerator();
     case 'bus_stop':
       return buildBusStop();
+    case 'parking_lot':
+      return buildParkingLot();
+    case 'parking_garage':
+      return buildParkingGarage();
     case 'metro_station':
       return buildMetroStation();
     case 'ferry_pier':
       return buildFerryPier();
+    case 'lighthouse':
+      return buildLighthouse();
     case 'cable_car_station':
       return buildCableCarStation();
     case 'helipad':
       return buildHelipad();
-    case 'airport':
-      return buildAirport();
+    case 'airport': {
+      const grp = buildAirport();
+      grp.scale.set(1.48, 1.32, 1.48);
+      return grp;
+    }
+    case 'airport_runway':
+      return buildAirportRunway();
+    case 'airport_terminal':
+      return buildAirportTerminal();
+    case 'airport_tower':
+      return buildAirportTower();
     case 'fire':
       return buildFireStation();
     case 'police':
@@ -1294,8 +2022,16 @@ export function createCivicMesh(type: ServiceType): THREE.Group {
       return buildSchool();
     case 'university':
       return buildUniversity();
-    case 'stadium':
-      return buildStadium();
+    case 'stadium': {
+      const grp = buildStadium();
+      grp.scale.set(1.42, 1.3, 1.42);
+      return grp;
+    }
+    case 'dome': {
+      const grp = buildDome();
+      grp.scale.set(1.48, 1.36, 1.48);
+      return grp;
+    }
     case 'city_hall':
       return buildCityHall();
     case 'skyscraper':

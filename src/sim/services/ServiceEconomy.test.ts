@@ -22,7 +22,10 @@ describe('ServiceSystem & EconomySystem', () => {
 
     const waterRes = world.placeService({ x: -36, z: -14 }, 'water');
     expect(waterRes.ok).toBe(true);
-    expect(world.services.utilities.waterSupply).toBeGreaterThanOrEqual(145);
+    expect(world.services.utilities.waterStorage).toBe(240);
+    expect(world.services.utilities.waterSupply).toBe(25);
+    expect(world.placeService({ x: -25, z: -14 }, 'water_well').ok).toBe(true);
+    expect(world.services.utilities.waterSupply).toBe(100);
 
     const fireRes = world.placeService({ x: -20, z: 10 }, 'fire');
     expect(fireRes.ok).toBe(true);

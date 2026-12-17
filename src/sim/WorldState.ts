@@ -4,6 +4,11 @@ import {
   type EmergencySnapshot,
   type IncidentKind,
 } from './EmergencySystem';
+import {
+  MilestonePolicySystem,
+  type MilestonePolicySnapshot,
+  type PolicyId,
+} from './MilestonePolicySystem';
 import { SimClock, type SimClockSnapshot, type SimSpeed } from './SimClock';
 import {
   TerrainData,
@@ -16,17 +21,19 @@ import {
 import { SurfaceWaterSystem } from './SurfaceWaterSystem';
 import { WeatherSystem, type WeatherMode, type WeatherSnapshot } from './WeatherSystem';
 import { CityAIAgent, type AIAgentSnapshot, type AIConfig } from './ai/CityAIAgent';
-import { evalQuadBezier } from './road/BezierMath';
+import { closestPointOnQuadBezier, evalQuadBezier } from './road/BezierMath';
 import {
   TUNNEL_PORTAL_APPROACH,
   getGroundRoadDeckY,
   getSegmentSampleY,
+  isGroundRoadType,
   isTunnelRoadType,
 } from './road/RoadElevation';
 import { RoadGraph } from './road/RoadGraph';
 import type { RoadRouteSegmentSpec } from './road/RoadRoutePlanner';
 import {
   ROAD_SPECS,
+  type BridgeStyle,
   type RoadNode,
   type RoadSegment,
   type RoadType,
@@ -45,9 +52,14 @@ import { AirTrafficSystem } from './traffic/AirTrafficSystem';
 import { BoatSystem } from './traffic/BoatSystem';
 import { CableCarSystem } from './traffic/CableCarSystem';
 import { PedestrianSystem } from './traffic/PedestrianSystem';
+import { BusRoutes, type BusRoute, type TransitSnapshot } from './traffic/BusRoutes';
+import { CommuteSystem } from './traffic/CommuteSystem';
+import type { CommuteSummary } from './traffic/CommuteTypes';
+import type { TrafficRule } from './traffic/TrafficRules';
 import { TrafficSystem } from './traffic/TrafficSystem';
 import { ZoneSystem, type SerializedBuilding, type SerializedLot } from './zoning/ZoneSystem';
-import type { ZoneType } from './zoning/ZoneTypes';
+import { getBuildingStats, type ZoneType } from './zoning/ZoneTypes';
+import { updatePopulation } from './PopulationSystem';
 import type { RealCityMapData } from './realworld/OsmParser';
 import {
   applyRealCityToWorld,
@@ -83,8 +95,22 @@ export interface SerializedWorldV1 {
   terrainDelta?: number[];
   aiConfig?: AIConfig;
   cheat?: CheatState;
+  milestones?: { unlockedIds: string[]; activePolicies: PolicyId[] };
   treasury: number;
   clockTick: number;
+  budgetRemainder?: number;
+  peakPopulation?: number;
+  netMigration?: number;
+  weather?: ReturnType<WeatherSystem['saveState']>;
+  surfaceWater?: ReturnType<SurfaceWaterSystem['saveState']>;
+  emergency?: ReturnType<EmergencySystem['saveState']>;
+  metroEnabled?: boolean;
+  busRoutes?: BusRoute[];
+  traffic?: ReturnType<TrafficSystem['saveState']>;
+  pedestrians?: ReturnType<PedestrianSystem['saveState']>;
+  boats?: ReturnType<BoatSystem['saveState']>;
+  airTraffic?: ReturnType<AirTrafficSystem['saveState']>;
+  cableCars?: ReturnType<CableCarSystem['saveState']>;
   taxRates: TaxRates;
   roads: { nodes: RoadNode[]; segments: RoadSegment[] };
   zones: { lots: SerializedLot[]; buildings: SerializedBuilding[] };
@@ -95,6 +121,9 @@ export type ActiveTool =
   | 'select'
   | 'road_2lane'
   | 'road_4lane'
+  | 'road_ramp'
+  | 'road_elevated'
+  | 'road_smooth'
   | 'road_tunnel'
   | 'road_mountain_tunnel'
   | 'zone_r'
@@ -109,12 +138,21 @@ export type ActiveTool =
   | 'service_water_treatment'
   | 'service_desalination_plant'
   | 'service_water_well'
+  | 'service_moisture_collector'
   | 'service_incinerator'
+  | 'metro_track'
+  | 'service_metro_station'
   | 'service_bus_stop'
+  | 'service_parking_lot'
+  | 'service_parking_garage'
   | 'service_ferry_pier'
+  | 'service_lighthouse'
   | 'service_cable_car_station'
   | 'service_helipad'
   | 'service_airport'
+  | 'service_airport_runway'
+  | 'service_airport_terminal'
+  | 'service_airport_tower'
   | 'service_fire'
   | 'service_police'
   | 'service_clinic'
@@ -122,6 +160,7 @@ export type ActiveTool =
   | 'service_school'
   | 'service_university'
   | 'service_stadium'
+  | 'service_dome'
   | 'service_city_hall'
   | 'service_skyscraper'
   | 'service_skyscraper_twin'
@@ -157,6 +196,20 @@ export interface WorldSnapshot {
   weeklyIncome: number;
   population: number;
   happiness: number; // 0..100
+  congestion: number;
+  metroEnabled: boolean;
+  activities: ReturnType<TrafficSystem['activities']['snapshot']>;
+  commute: CommuteSummary;
+  parking: CommuteSystem['parking'];
+  travel: TrafficSystem['travel'];
+  transit: TransitSnapshot;
+  housing: {
+    capacity: number;
+    vacant: number;
+    abandoned: number;
+    declining: number;
+    netMigration: number;
+  };
   roadCount: number;
   floodedRoadCount: number;
   floodedTunnelCount: number;
@@ -177,6 +230,7 @@ export interface WorldSnapshot {
   clock: SimClockSnapshot;
   weather: WeatherSnapshot;
   emergency: EmergencySnapshot;
+  milestones: MilestonePolicySnapshot;
   ai: AIAgentSnapshot;
   cheat: CheatState;
 }
@@ -194,10 +248,13 @@ export class WorldState {
   public readonly clock = new SimClock();
   public readonly weather = new WeatherSystem();
   public readonly surfaceWater = new SurfaceWaterSystem();
-  public terrain: TerrainData = new TerrainData(320, 42, 'valley');
+  constructor(public terrain = new TerrainData(320, 42, 'valley')) {}
   public readonly roads = new RoadGraph();
   public readonly zones = new ZoneSystem();
   public readonly traffic = new TrafficSystem();
+  public metroEnabled = false;
+  private readonly commutes = new CommuteSystem();
+  private readonly buses = new BusRoutes();
   public readonly pedestrians = new PedestrianSystem();
   public readonly boats = new BoatSystem();
   public readonly airTraffic = new AirTrafficSystem();
@@ -205,6 +262,7 @@ export class WorldState {
   public readonly services = new ServiceSystem();
   public readonly economy = new EconomySystem();
   public readonly emergency = new EmergencySystem();
+  public readonly milestones = new MilestonePolicySystem();
   public readonly ai = new CityAIAgent();
   public readonly floodedSegments = new Map<string, SegmentFloodInfo>();
   public floodedBuildingCount = 0;
@@ -220,7 +278,12 @@ export class WorldState {
   public cityName = '晨曦河谷';
   public treasury = 100000;
   public weeklyIncome = 0;
+  // Numerator in units of 1 / TICKS_PER_WEEK dollars.
+  private budgetRemainder = 0;
+  private static readonly TICKS_PER_WEEK = SimClock.TICKS_PER_DAY * 7;
   public population = 0;
+  private peakPopulation = 0;
+  private netMigration = 0;
   public happiness = 76;
   public demand: RCIDemand = {
     residential: 0.65,
@@ -229,6 +292,12 @@ export class WorldState {
   };
   private spawnedBuildingQueue: Vec2[] = [];
   private natureClearQueue: Array<{ points: Vec2[]; radius: number }> = [];
+  private lastCoverageKey = '';
+  public readonly basculeStates = new Map<
+    string,
+    { state: 'closed' | 'clearing' | 'open' | 'closing'; openRatio: number }
+  >();
+  private readonly basculeBlockedSegments = new Set<string>();
 
   public setSpeed(speed: SimSpeed): void {
     this.clock.setSpeed(speed);
@@ -273,11 +342,89 @@ export class WorldState {
     return this.cheat.enabled && this.cheat.infiniteUtilities;
   }
 
-  public setCheatState(partial: Partial<CheatState>): void {
-    this.cheat = { ...this.cheat, ...partial };
+  private recomputeServiceCoverage(): void {
+    const policyFx = this.milestones.getPolicyEffects();
     this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
       infiniteUtilities: this.isInfiniteUtilities(),
+      utilityRadiusMult: policyFx.utilityRadiusMult,
+      utilitySupplyMult: policyFx.utilitySupplyMult,
     });
+  }
+
+  private refreshCommutes(): void {
+    if (this.traffic.laneGraph.builtRoadVersion !== this.roads.version) {
+      this.traffic.syncWithRoads(this.roads, this.terrain);
+    }
+    this.buses.update(this.traffic.laneGraph, this.services, this.floodedSegments);
+    const freeTransit = this.milestones.activePolicies.has('free_public_transit');
+    this.commutes.update(
+      this.traffic.laneGraph, this.zones, this.services, this.floodedSegments,
+      freeTransit, this.buses, this.metroEnabled,
+    );
+    this.traffic.activities.update(this.zones, this.services, this.commutes.components);
+  }
+
+  public setTrafficRule(id: string, rule: TrafficRule): boolean {
+    const seg = this.roads.segments.get(id);
+    if (!seg) return false;
+    const ok = rule.type === 'direction'
+      ? this.roads.setOneWay(id, rule.direction)
+      : rule.type === 'turn'
+        ? this.roads.setTurnAllowed(id, rule.end, rule.target, rule.allowed)
+        : this.roads.setSignal(rule.end === 'start' ? seg.startNodeId : seg.endNodeId, rule.mode, rule.seconds);
+    if (!ok) return false;
+    this.traffic.syncWithRoads(this.roads, this.terrain);
+    this.refreshTotalsAndEconomy();
+    return true;
+  }
+
+  public saveBusRoute(route: BusRoute): boolean {
+    if (!this.buses.save(route, this.services)) return false;
+    this.commutes.invalidate();
+    this.refreshTotalsAndEconomy();
+    return true;
+  }
+
+  public deleteBusRoute(id: string): void {
+    if (!this.buses.delete(id)) return;
+    this.commutes.invalidate();
+    this.refreshTotalsAndEconomy();
+  }
+
+  public getBuildingCommute(id: string) {
+    this.refreshCommutes();
+    return this.commutes.forBuilding(id, this.zones);
+  }
+
+  private tourismPassengers() {
+    return this.boats.getActivePassengers(this.services) +
+      this.airTraffic.getActivePassengers() + this.cableCars.getActivePassengers();
+  }
+
+  private computeBudgetNow(): BudgetSummary {
+    this.refreshCommutes();
+    const policyFx = this.milestones.getPolicyEffects();
+    const activeTourismPassengers = this.tourismPassengers();
+    return this.economy.computeBudget(this.roads, this.zones, this.services, {
+      taxBonusMult: policyFx.taxBonusMult,
+      tourismBonusMult: policyFx.tourismBonusMult,
+      weeklyPolicyUpkeep: policyFx.weeklyPolicyUpkeep,
+      activeTourismPassengers,
+      employment: this.commutes.employment,
+      activeJobs: this.commutes.jobCount,
+    });
+  }
+
+  public togglePolicy(id: PolicyId): boolean {
+    const active = this.milestones.togglePolicy(id);
+    this.recomputeServiceCoverage();
+    this.refreshTotalsAndEconomy();
+    return active;
+  }
+
+  public setCheatState(partial: Partial<CheatState>): void {
+    this.cheat = { ...this.cheat, ...partial };
+    this.recomputeServiceCoverage();
     this.refreshTotalsAndEconomy();
   }
 
@@ -291,9 +438,7 @@ export class WorldState {
     const spawned = this.zones.spawnAllEmptyZonedLots(60);
     if (spawned.length > 0) {
       this.spawnedBuildingQueue.push(...spawned);
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.refreshTotalsAndEconomy();
     }
     return spawned.length;
@@ -302,15 +447,14 @@ export class WorldState {
   public cheatUpgradeAllBuildings(): number {
     const upgraded = this.zones.upgradeAllBuildings();
     if (upgraded > 0) {
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.refreshTotalsAndEconomy();
     }
     return upgraded;
   }
 
   public serialize(): SerializedWorldV1 {
+    this.refreshCommutes();
     return {
       version: 1,
       savedAt: new Date().toISOString(),
@@ -323,15 +467,26 @@ export class WorldState {
       terrainDelta: this.terrain.exportHeightDeltas(),
       aiConfig: { ...this.ai.config },
       cheat: { ...this.cheat },
+      milestones: this.milestones.exportState(),
       treasury: this.treasury,
       clockTick: this.clock.getTick(),
+      budgetRemainder: this.budgetRemainder,
+      peakPopulation: this.peakPopulation,
+      netMigration: this.netMigration,
+      weather: this.weather.saveState(),
+      surfaceWater: this.surfaceWater.saveState(),
+      emergency: this.emergency.saveState(),
+      metroEnabled: this.metroEnabled,
+      busRoutes: structuredClone([...this.buses.routes]),
+      traffic: this.traffic.saveState(),
+      pedestrians: this.pedestrians.saveState(),
+      boats: this.boats.saveState(),
+      airTraffic: this.airTraffic.saveState(),
+      cableCars: this.cableCars.saveState(),
       taxRates: { ...this.economy.taxRates },
       roads: {
         nodes: Array.from(this.roads.nodes.values()).map((n) => ({ ...n })),
-        segments: Array.from(this.roads.segments.values()).map((s) => ({
-          ...s,
-          control: { ...s.control },
-        })),
+        segments: structuredClone(Array.from(this.roads.segments.values())),
       },
       zones: this.zones.serialize(),
       services: this.services.serialize(),
@@ -359,6 +514,10 @@ export class WorldState {
     this.cityName = data.cityName || '晨曦河谷';
     this.treasury = Math.max(0, Math.round(data.treasury));
     this.clock.setTick(data.clockTick);
+    this.peakPopulation = data.peakPopulation ?? 0;
+    this.netMigration = data.netMigration ?? 0;
+    this.budgetRemainder = Number.isSafeInteger(data.budgetRemainder)
+      ? (data.budgetRemainder ?? 0) % WorldState.TICKS_PER_WEEK : 0;
     this.economy.setTaxRate('residential', data.taxRates.residential);
     this.economy.setTaxRate('commercial', data.taxRates.commercial);
     this.economy.setTaxRate('industrial', data.taxRates.industrial);
@@ -385,10 +544,21 @@ export class WorldState {
     this.roads.loadSnapshot(data.roads.nodes, data.roads.segments);
     this.services.loadSnapshot(data.services, this.roads, this.terrain, this.zones);
     this.zones.loadSnapshot(data.zones, this.roads, this.terrain, this.services);
-    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-      infiniteUtilities: this.isInfiniteUtilities(),
-    });
+    this.relocateRoadOverlappingServices();
+    if (!data.terrainDelta || data.terrainDelta.length === 0) {
+      this.gradeTerrainForRoadSegments(Array.from(this.roads.segments.keys()));
+      for (const sb of this.services.buildings.values()) {
+        if (sb.type === 'helipad' || sb.type === 'airport' || sb.type === 'airport_runway') continue;
+        this.terrain.gradeBuildingFootprint(sb.x, sb.z, sb.size * 0.55, sb.y);
+      }
+      for (const zb of this.zones.buildings.values()) {
+        this.terrain.gradeBuildingFootprint(zb.x, zb.z, 3.8, zb.y);
+      }
+    }
+    this.milestones.loadState(data.milestones);
+    this.recomputeServiceCoverage();
     this.traffic.clear(this.roads, this.terrain);
+    this.commutes.invalidate();
     this.pedestrians.clear();
     this.boats.clear();
     this.airTraffic.clear();
@@ -397,6 +567,16 @@ export class WorldState {
     this.weather.reset();
     this.surfaceWater.reset(this.terrain);
     this.emergency.reset();
+    if (data.weather) this.weather.loadState(data.weather);
+    if (data.surfaceWater) this.surfaceWater.loadState(data.surfaceWater);
+    if (data.emergency) this.emergency.loadState(data.emergency);
+    this.metroEnabled = data.metroEnabled === true;
+    this.buses.load(data.busRoutes);
+    if (data.traffic) this.traffic.loadState(data.traffic);
+    if (data.pedestrians) this.pedestrians.loadState(data.pedestrians);
+    if (data.boats) this.boats.loadState(data.boats);
+    if (data.airTraffic) this.airTraffic.loadState(data.airTraffic);
+    if (data.cableCars) this.cableCars.loadState(data.cableCars);
     this.floodedSegments.clear();
     this.floodedBuildingCount = 0;
     this.spawnedBuildingQueue = [];
@@ -411,6 +591,11 @@ export class WorldState {
     this.cityName = trimmed || '晨曦河谷';
     this.treasury = Math.max(0, Math.round(config.startingTreasury));
     this.clock.setTick(0);
+    this.metroEnabled = false;
+    this.buses.load();
+    this.peakPopulation = 0;
+    this.netMigration = 0;
+    this.budgetRemainder = 0;
     this.economy.setTaxRate('residential', 9);
     this.economy.setTaxRate('commercial', 9);
     this.economy.setTaxRate('industrial', 9);
@@ -418,6 +603,7 @@ export class WorldState {
     this.zones.clear();
     this.services.clear(this.roads, this.terrain, this.zones);
     this.traffic.clear(this.roads, this.terrain);
+    this.commutes.invalidate();
     this.pedestrians.clear();
     this.boats.clear();
     this.airTraffic.clear();
@@ -425,6 +611,7 @@ export class WorldState {
     this.weather.reset();
     this.surfaceWater.reset(this.terrain);
     this.emergency.reset();
+    this.milestones.reset();
     this.floodedSegments.clear();
     this.floodedBuildingCount = 0;
     this.ai.setConfig({ enabled: false });
@@ -485,9 +672,7 @@ export class WorldState {
     this.roads.refreshElevations(this.terrain);
     this.zones.refreshElevations(this.terrain);
     this.services.refreshElevations(this.terrain);
-    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-      infiniteUtilities: this.isInfiniteUtilities(),
-    });
+    this.recomputeServiceCoverage();
     this.traffic.syncWithRoads(this.roads, this.terrain);
     this.boats.rebuildWaterGrid(this.terrain);
     this.refreshTotalsAndEconomy();
@@ -565,13 +750,99 @@ export class WorldState {
     }
   }
 
+  /**
+   * Nudges any service building that overlaps a ground road (e.g. from a legacy save or road widening)
+   * onto the nearest dry, clear roadside spot so buildings never sit inside asphalt lanes.
+   */
+  private relocateRoadOverlappingServices(): void {
+    const bound = this.terrain.halfSize - 12;
+    const overlapsAnyRoad = (x: number, z: number, size: number): { hitPt: Vec2; minClear: number } | null => {
+      for (const seg of this.roads.segments.values()) {
+        if (!isGroundRoadType(seg.type) && seg.type !== 'road_ramp') continue;
+        const minClear = ROAD_SPECS[seg.type].totalWidth * 0.5 + size * 0.52 + 0.35;
+        const curve = this.roads.getSegmentCurve(seg);
+        const hit = closestPointOnQuadBezier(curve.p0, curve.p1, curve.p2, { x, z }, 20);
+        if (hit.distSq < minClear * minClear) {
+          return { hitPt: hit.point, minClear };
+        }
+      }
+      return null;
+    };
+
+    const overlapsOtherService = (x: number, z: number, size: number, selfId: string): boolean => {
+      for (const other of this.services.buildings.values()) {
+        if (other.id === selfId) continue;
+        const minD = (other.size + size) * 0.5 + 0.35;
+        if (Math.hypot(other.x - x, other.z - z) < minD) return true;
+      }
+      return false;
+    };
+
+    let movedAny = false;
+    for (const b of this.services.buildings.values()) {
+      if (b.type === 'ferry_pier' || b.type === 'metro_station') continue;
+      const overlap = overlapsAnyRoad(b.x, b.z, b.size);
+      if (!overlap) continue;
+
+      const baseDx = b.x - overlap.hitPt.x;
+      const baseDz = b.z - overlap.hitPt.z;
+      const baseAng = Math.hypot(baseDx, baseDz) > 0.1 ? Math.atan2(baseDz, baseDx) : 0;
+
+      let bestPos: Vec2 | null = null;
+      for (let dist = 2.5; dist <= 22 && !bestPos; dist += 2.0) {
+        for (let k = 0; k < 12; k++) {
+          const ang = baseAng + (k * Math.PI * 2) / 12;
+          const cx = b.x + Math.cos(ang) * dist;
+          const cz = b.z + Math.sin(ang) * dist;
+          if (Math.abs(cx) > bound || Math.abs(cz) > bound) continue;
+          if (this.terrain.getHeightAt(cx, cz) < this.terrain.waterLevel + 0.35) continue;
+          if (this.terrain.isInVolcanoNoBuildZone(cx, cz, 2)) continue;
+          if (overlapsAnyRoad(cx, cz, b.size)) continue;
+          if (overlapsOtherService(cx, cz, b.size, b.id)) continue;
+          bestPos = { x: cx, z: cz };
+          break;
+        }
+      }
+
+      if (bestPos) {
+        b.x = bestPos.x;
+        b.z = bestPos.z;
+        b.y = this.terrain.getHeightAt(b.x, b.z);
+        movedAny = true;
+      }
+    }
+
+    if (movedAny) {
+      this.services.refreshElevations(this.terrain);
+      this.zones.syncWithRoads(this.roads, this.terrain, this.services);
+    }
+  }
+
   public buildRoad(
     start: Vec2,
     control: Vec2,
     end: Vec2,
     type: RoadType,
     bridgeHeightOffset = 0,
+    bridgeStyle?: BridgeStyle,
   ): { ok: boolean; cost: number; reason?: string; points: Vec2[] } {
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const pt = evalQuadBezier(start, control, end, t);
+      if (this.terrain.isInVolcanoNoBuildZone(pt.x, pt.z, 2)) {
+        return { ok: false, cost: 0, reason: '火山禁建區（火山口至山腳）禁止興建道路與建築物', points: [] };
+      }
+    }
+    if (isGroundRoadType(type) || type === 'road_ramp') {
+      const roadHalfW = ROAD_SPECS[type].totalWidth * 0.5;
+      for (const b of this.services.buildings.values()) {
+        if (b.type === 'metro_station' || b.type === 'ferry_pier') continue;
+        const minClear = roadHalfW + b.size * 0.52 + 0.25;
+        const hit = closestPointOnQuadBezier(start, control, end, { x: b.x, z: b.z }, 24);
+        if (hit.distSq < minClear * minClear) {
+          return { ok: false, cost: 0, reason: '道路不可穿越既有公共設施', points: [] };
+        }
+      }
+    }
     const unlimited = this.isUnlimitedMoney();
     const available = unlimited ? 999_999_999 : this.treasury;
     const check = this.roads.validateDraft(start, control, end, type, this.terrain, available);
@@ -579,7 +850,15 @@ export class WorldState {
       return { ok: false, cost: check.cost, reason: check.reason, points: [] };
     }
 
-    const added = this.roads.addRoad(start, control, end, type, this.terrain, bridgeHeightOffset);
+    const added = this.roads.addRoad(
+      start,
+      control,
+      end,
+      type,
+      this.terrain,
+      bridgeHeightOffset,
+      bridgeStyle,
+    );
     if (!added) {
       return { ok: false, cost: 0, reason: '無法建立重複或無效路段', points: [] };
     }
@@ -590,9 +869,7 @@ export class WorldState {
     this.zones.syncWithRoads(this.roads, this.terrain, this.services);
     this.traffic.syncWithRoads(this.roads, this.terrain);
     this.pedestrians.syncWithRoads(this.roads);
-    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-      infiniteUtilities: this.isInfiniteUtilities(),
-    });
+    this.recomputeServiceCoverage();
     this.refreshTotalsAndEconomy();
 
     const points: Vec2[] = [];
@@ -620,6 +897,23 @@ export class WorldState {
       return { ok: false, cost: estimatedTotal, reason: '資金不足', points: [] };
     }
 
+    // Validate the entire route with the same snapping, grading and cost rules.
+    // A failed draft must not touch live terrain, buildings, traffic or funds.
+    if (segments.length > 1) {
+      const draft = new WorldState(this.terrain.clone());
+      Object.assign(draft.roads, structuredClone(this.roads));
+      draft.treasury = this.treasury;
+      draft.cheat = { ...this.cheat };
+      for (const [i, seg] of segments.entries()) {
+        const result = draft.buildRoad(
+          seg.start, seg.control, seg.end, seg.roadType, seg.bridgeHeightOffset,
+        );
+        if (!result.ok) {
+          return { ok: false, cost: 0, points: [], reason: `第 ${i + 1} 段：${result.reason}` };
+        }
+      }
+    }
+
     let totalCost = 0;
     const allPoints: Vec2[] = [];
     for (const seg of segments) {
@@ -632,7 +926,7 @@ export class WorldState {
       );
       if (!res.ok) {
         return {
-          ok: allPoints.length > 0,
+          ok: false,
           cost: totalCost,
           reason: res.reason ?? '部分路段無法建造',
           points: allPoints,
@@ -653,6 +947,74 @@ export class WorldState {
     this.pedestrians.syncWithRoads(this.roads);
     this.refreshTotalsAndEconomy();
     return true;
+  }
+
+  public setBridgeStyle(segmentId: string, style: BridgeStyle): boolean {
+    if (!this.roads.setSegmentBridgeStyle(segmentId, style)) {
+      return false;
+    }
+    this.refreshTotalsAndEconomy();
+    return true;
+  }
+
+  public smoothRoadJunctionAt(
+    pos: Vec2,
+  ): {
+    ok: boolean;
+    nodeId?: string;
+    degree?: number;
+    smoothedNodes?: number;
+    mergedNodes?: number;
+    removedSegments?: number;
+    updatedCount?: number;
+    reason?: string;
+  } {
+    const res = this.roads.smoothRoadArea(pos, this.terrain, 26);
+    if (!res.ok) {
+      return { ok: false, reason: res.reason };
+    }
+    this.gradeTerrainForRoadSegments(res.updatedSegments);
+    this.zones.syncWithRoads(this.roads, this.terrain, this.services);
+    this.traffic.syncWithRoads(this.roads, this.terrain);
+    this.pedestrians.syncWithRoads(this.roads);
+    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
+      infiniteUtilities: this.isInfiniteUtilities(),
+    });
+    this.refreshTotalsAndEconomy();
+    const nearest = this.roads.findJunctionNodeNear(pos, 26);
+    return {
+      ok: true,
+      nodeId: nearest?.node.id,
+      degree: nearest?.degree ?? 2,
+      smoothedNodes: res.smoothedNodes,
+      mergedNodes: res.mergedNodes,
+      removedSegments: res.removedSegments,
+      updatedCount: res.updatedSegments.length,
+    };
+  }
+
+  public smoothRoadSegmentEndpoints(segmentId: string): { ok: boolean; smoothedCount: number } {
+    const seg = this.roads.segments.get(segmentId);
+    if (!seg) return { ok: false, smoothedCount: 0 };
+    const updatedAll = new Set<string>();
+    let smoothedCount = 0;
+    for (const nid of [seg.startNodeId, seg.endNodeId]) {
+      const res = this.roads.smoothJunction(nid, this.terrain);
+      if (res.ok) {
+        smoothedCount += 1;
+        for (const sid of res.updatedSegments) updatedAll.add(sid);
+      }
+    }
+    if (smoothedCount === 0) return { ok: false, smoothedCount: 0 };
+    this.gradeTerrainForRoadSegments(Array.from(updatedAll));
+    this.zones.syncWithRoads(this.roads, this.terrain, this.services);
+    this.traffic.syncWithRoads(this.roads, this.terrain);
+    this.pedestrians.syncWithRoads(this.roads);
+    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
+      infiniteUtilities: this.isInfiniteUtilities(),
+    });
+    this.refreshTotalsAndEconomy();
+    return { ok: true, smoothedCount };
   }
 
   public triggerIncident(kind: IncidentKind): void {
@@ -784,12 +1146,11 @@ export class WorldState {
     const actualCost = unlimited ? 0 : cost;
     this.treasury -= actualCost;
     this.gradeTerrainForRoadSegments([segmentId]);
+    this.relocateRoadOverlappingServices();
     this.zones.syncWithRoads(this.roads, this.terrain, this.services);
     this.traffic.syncWithRoads(this.roads, this.terrain);
     this.pedestrians.syncWithRoads(this.roads);
-    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-      infiniteUtilities: this.isInfiniteUtilities(),
-    });
+    this.recomputeServiceCoverage();
     this.refreshTotalsAndEconomy();
     return { ok: true, cost: actualCost };
   }
@@ -805,9 +1166,7 @@ export class WorldState {
     this.zones.syncWithRoads(this.roads, this.terrain, this.services);
     this.traffic.syncWithRoads(this.roads, this.terrain);
     this.pedestrians.syncWithRoads(this.roads);
-    this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-      infiniteUtilities: this.isInfiniteUtilities(),
-    });
+    this.recomputeServiceCoverage();
     this.refreshTotalsAndEconomy();
     return { ok: true, refund };
   }
@@ -819,9 +1178,7 @@ export class WorldState {
   ): { changed: number; clearedPoints: Vec2[] } {
     const res = this.zones.paintZoneAt(pos, radius, zone);
     if (res.changed > 0) {
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.refreshTotalsAndEconomy();
     }
     return res;
@@ -830,9 +1187,7 @@ export class WorldState {
   public bulldozeBuilding(buildingId: string): boolean {
     const removed = this.zones.removeBuilding(buildingId);
     if (removed) {
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.refreshTotalsAndEconomy();
     }
     return removed;
@@ -859,10 +1214,21 @@ export class WorldState {
     if (res.ok) {
       const actualCost = unlimited ? 0 : res.cost;
       this.treasury -= actualCost;
+      if (
+        res.building &&
+        res.building.type !== 'helipad' &&
+        res.building.type !== 'airport' &&
+        res.building.type !== 'airport_runway'
+      ) {
+        this.terrain.gradeBuildingFootprint(
+          res.building.x,
+          res.building.z,
+          res.building.size * 0.55,
+          res.building.y,
+        );
+      }
       this.zones.syncWithRoads(this.roads, this.terrain, this.services);
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.cableCars.syncWithServices(this.services, this.terrain);
       this.refreshTotalsAndEconomy();
       return { ...res, cost: actualCost };
@@ -875,9 +1241,7 @@ export class WorldState {
     if (res.ok) {
       this.treasury += res.refund;
       this.zones.syncWithRoads(this.roads, this.terrain, this.services);
-      this.services.recomputeCoverage(this.roads, this.terrain, this.zones, {
-        infiniteUtilities: this.isInfiniteUtilities(),
-      });
+      this.recomputeServiceCoverage();
       this.cableCars.syncWithServices(this.services, this.terrain);
       this.refreshTotalsAndEconomy();
     }
@@ -899,8 +1263,11 @@ export class WorldState {
   private refreshTotalsAndEconomy(): void {
     const totals = this.zones.getTotals();
     this.population = totals.population;
+    this.peakPopulation = Math.max(this.peakPopulation, this.population);
 
     const baseDemand = this.zones.computeDemand();
+    const extBoost = this.services.computeExternalDemandBoost();
+    const policyFx = this.milestones.getPolicyEffects();
     const util = this.services.utilities;
     let utilPenalty = 0;
     if (util.powerDemand > util.powerSupply) utilPenalty += 0.25;
@@ -912,17 +1279,29 @@ export class WorldState {
     } else {
       this.demand = {
         residential: clamp(
-          baseDemand.residential + this.economy.getDemandTaxOffset('residential') - utilPenalty,
+          baseDemand.residential +
+            extBoost.residential +
+            policyFx.demandBonusR +
+            this.economy.getDemandTaxOffset('residential') -
+            utilPenalty,
           -0.4,
           1,
         ),
         commercial: clamp(
-          baseDemand.commercial + this.economy.getDemandTaxOffset('commercial') - utilPenalty,
+          baseDemand.commercial +
+            extBoost.commercial +
+            policyFx.demandBonusC +
+            this.economy.getDemandTaxOffset('commercial') -
+            utilPenalty,
           -0.4,
           1,
         ),
         industrial: clamp(
-          baseDemand.industrial + this.economy.getDemandTaxOffset('industrial') - utilPenalty,
+          baseDemand.industrial +
+            extBoost.industrial +
+            policyFx.demandBonusI +
+            this.economy.getDemandTaxOffset('industrial') -
+            utilPenalty,
           -0.4,
           1,
         ),
@@ -935,29 +1314,147 @@ export class WorldState {
       this.floodedSegments.size * 3.5 + this.floodedBuildingCount * 1.5,
     );
     const emergencyPenalty = this.emergency.getHappinessPenalty();
-    const budget = this.economy.computeBudget(this.roads, this.zones, this.services);
+    const budget = this.computeBudgetNow();
     this.weeklyIncome = budget.netIncome;
-    this.happiness = this.services.computeHappiness(
-      this.economy.taxRates,
-      this.traffic.getAverageCongestion(),
-      floodPenalty + emergencyPenalty,
+    this.happiness = clamp(
+      this.services.computeHappiness(
+        this.economy.taxRates,
+        this.traffic.getAverageCongestion(),
+        floodPenalty + emergencyPenalty,
+      ) + policyFx.happinessBonus,
+      5,
+      100,
     );
+  }
+
+  private updateBasculeBridgeStates(dt: number): void {
+    this.basculeBlockedSegments.clear();
+    const activeIds = new Set<string>();
+
+    for (const seg of this.roads.segments.values()) {
+      if (seg.bridgeStyle !== 'bascule') continue;
+      activeIds.add(seg.id);
+      let entry = this.basculeStates.get(seg.id);
+      if (!entry) {
+        entry = { state: 'closed', openRatio: 0 };
+        this.basculeStates.set(seg.id, entry);
+      }
+
+      const curve = this.roads.getSegmentCurve(seg);
+      const mid = evalQuadBezier(curve.p0, curve.p1, curve.p2, 0.5);
+
+      let boatNear = false;
+      for (const b of this.boats.boats.values()) {
+        const dx = b.x - mid.x;
+        const dz = b.z - mid.z;
+        if (dx * dx + dz * dz < 34 * 34) {
+          boatNear = true;
+          break;
+        }
+      }
+
+      let vehicleOnSpan = false;
+      for (const v of this.traffic.vehicles.values()) {
+        const laneId = v.route[v.routeIndex];
+        if (!laneId) continue;
+        const lane = this.traffic.laneGraph.lanes.get(laneId);
+        if (!lane || lane.segmentId !== seg.id) continue;
+        // Wait until all vehicles (including buses near the hinge) have completely cleared [0.16, 0.86]
+        if (v.distOnLane >= lane.length * 0.16 && v.distOnLane <= lane.length * 0.86) {
+          vehicleOnSpan = true;
+          break;
+        }
+      }
+      if (!vehicleOnSpan) {
+        for (const p of this.pedestrians.pedestrians.values()) {
+          if (p.segmentId === seg.id && p.t >= 0.24 && p.t <= 0.76) {
+            vehicleOnSpan = true;
+            break;
+          }
+        }
+      }
+
+      if (entry.state === 'closed') {
+        entry.openRatio = 0;
+        if (boatNear) {
+          entry.state = vehicleOnSpan ? 'clearing' : 'open';
+        }
+      } else if (entry.state === 'clearing') {
+        entry.openRatio = 0;
+        if (!boatNear) {
+          entry.state = 'closed';
+        } else if (!vehicleOnSpan) {
+          entry.state = 'open';
+        }
+      } else if (entry.state === 'open') {
+        entry.openRatio = Math.min(1, entry.openRatio + 0.85 * dt);
+        if (!boatNear) {
+          entry.state = 'closing';
+        }
+      } else if (entry.state === 'closing') {
+        if (boatNear) {
+          entry.state = 'open';
+        } else {
+          entry.openRatio = Math.max(0, entry.openRatio - 0.75 * dt);
+          if (entry.openRatio <= 0.001) {
+            entry.openRatio = 0;
+            entry.state = 'closed';
+          }
+        }
+      }
+
+      if (entry.state !== 'closed') {
+        this.basculeBlockedSegments.add(seg.id);
+      }
+    }
+
+    for (const id of this.basculeStates.keys()) {
+      if (!activeIds.has(id)) {
+        this.basculeStates.delete(id);
+      }
+    }
   }
 
   public step(realDeltaSeconds: number): number {
     return this.clock.advance(realDeltaSeconds, (dt, tick) => {
       const fastGrowth = this.cheat.enabled && this.cheat.instantGrowth;
-      const infiniteUtilities = this.isInfiniteUtilities();
+      const policyFx = this.milestones.getPolicyEffects();
 
-      const res = this.zones.tick(dt, tick, this.demand, fastGrowth);
+      const clock = this.clock.getSnapshot();
+      const res = this.zones.tick(dt, tick, this.demand, fastGrowth, this.services, {
+        upgradeSpeedMult: policyFx.upgradeSpeedMult,
+        lv5LandValueThreshold: policyFx.lv5LandValueThreshold,
+      });
       if (res.spawnedPositions.length > 0) {
         this.spawnedBuildingQueue.push(...res.spawnedPositions);
-        this.services.recomputeCoverage(this.roads, this.terrain, this.zones, { infiniteUtilities });
+        this.recomputeServiceCoverage();
       } else if (tick % 12 === 0) {
-        this.services.recomputeCoverage(this.roads, this.terrain, this.zones, { infiniteUtilities });
+        const covKey = `${this.roads.version}_${this.zones.buildingVersion}_${this.services.version}_${this.terrain.version}_${this.cheat.enabled && this.cheat.infiniteUtilities ? 1 : 0}`;
+        if (covKey !== this.lastCoverageKey) {
+          this.lastCoverageKey = covKey;
+          this.recomputeServiceCoverage();
+        }
+      }
+
+      if (tick % 120 === 0) {
+        const before = this.zones.getTotals().population;
+        this.peakPopulation = Math.max(this.peakPopulation, before);
+        updatePopulation(
+          this.zones.buildings.values(),
+          this.services.buildingUtilityStatus,
+          this.happiness,
+          this.demand.residential,
+          this.peakPopulation,
+        );
+        const version = this.zones.buildingVersion;
+        this.zones.updateDecline();
+        this.commutes.invalidate();
+        this.netMigration = this.zones.getTotals().population - before;
+        if (version !== this.zones.buildingVersion) this.recomputeServiceCoverage();
       }
 
       this.weather.tick(dt);
+
       if (tick % 2 === 0) {
         this.surfaceWater.tick(
           dt * 2,
@@ -977,6 +1474,11 @@ export class WorldState {
         this.recomputeFloodStatus();
       }
       this.emergency.tick(dt, this);
+      this.services.tickDomeEvents(dt, clock.hour, this.population);
+      this.refreshCommutes();
+      const flow = this.commutes.flow(clock.hour + clock.minute / 60);
+      this.traffic.daily.clock(clock, this.services);
+      this.updateBasculeBridgeStates(dt);
       this.traffic.tick(
         dt,
         tick,
@@ -986,6 +1488,11 @@ export class WorldState {
         this.terrain,
         this.floodedSegments,
         this.emergency.getAccidentSegmentIds(),
+        this.emergency.getPoliceDirectedSegmentIds(),
+        flow,
+        this.buses.dispatchRoutes(),
+        this.emergency.incidents.values(),
+        this.basculeBlockedSegments,
       );
       this.pedestrians.tick(
         dt,
@@ -995,6 +1502,8 @@ export class WorldState {
         this.services,
         this.terrain,
         this.floodedSegments,
+        flow,
+        this.basculeBlockedSegments,
       );
       this.boats.tick(
         dt,
@@ -1005,19 +1514,51 @@ export class WorldState {
         this.roads,
         this.weather.tideOffset,
       );
-      this.airTraffic.tick(dt, tick, this.terrain, this.services, this.zones, this.population);
+      this.airTraffic.tick(dt, tick, this.terrain, this.services, this.zones, this.population, this.roads);
+      for (const crash of this.airTraffic.drainPendingCrashes()) {
+        this.emergency.triggerAirCrash(crash, this);
+      }
       this.cableCars.tick(dt, this.services, this.terrain, this.population);
       this.ai.tick(this, tick);
-      this.refreshTotalsAndEconomy();
 
-      if (tick % 60 === 0 && !this.isUnlimitedMoney()) {
-        const budget = this.economy.computeBudget(this.roads, this.zones, this.services);
-        this.treasury = Math.max(0, this.treasury + Math.round(budget.netIncome * 0.15));
+      if (tick % 6 === 0) {
+        this.refreshTotalsAndEconomy();
+      }
+
+      const milestoneRes = this.milestones.evaluate(this.population, dt);
+      if (milestoneRes.rewardTreasury > 0 && !this.isUnlimitedMoney()) {
+        this.treasury = clamp(this.treasury + milestoneRes.rewardTreasury, 0, 99_999_999);
+      }
+
+      if (!this.isUnlimitedMoney()) {
+        this.budgetRemainder += this.weeklyIncome;
+        const change = Math.trunc(this.budgetRemainder / WorldState.TICKS_PER_WEEK);
+        this.treasury = Math.max(0, this.treasury + change);
+        this.budgetRemainder -= change * WorldState.TICKS_PER_WEEK;
+        if (this.treasury === 0 && this.budgetRemainder < 0) this.budgetRemainder = 0;
       }
     });
   }
 
+  private getHousingSummary(): WorldSnapshot['housing'] {
+    let capacity = 0;
+    let vacant = 0;
+    let abandoned = 0;
+    let declining = 0;
+    for (const b of this.zones.buildings.values()) {
+      if (b.zone !== 'residential') continue;
+      const places = getBuildingStats(b.zone, b.level).residents;
+      capacity += places;
+      vacant += Math.max(0, places - b.residents);
+      if (b.abandoned) abandoned++;
+      else if (b.declineTicks) declining++;
+    }
+    return { capacity, vacant, abandoned, declining, netMigration: this.netMigration };
+  }
+
   public getSnapshot(): WorldSnapshot {
+    const clock = this.clock.getSnapshot();
+    const budget = this.computeBudgetNow();
     let floodedTunnelCount = 0;
     for (const segId of this.floodedSegments.keys()) {
       const seg = this.roads.segments.get(segId);
@@ -1031,9 +1572,17 @@ export class WorldState {
       mapSize: this.terrain.size,
       terrainSeed: this.terrain.seed,
       treasury: this.treasury,
-      weeklyIncome: this.weeklyIncome,
+      weeklyIncome: budget.netIncome,
       population: this.population,
       happiness: this.happiness,
+      congestion: this.traffic.getAverageCongestion(),
+      parking: this.commutes.parking,
+      activities: this.traffic.activities.snapshot(this.traffic.vehicles),
+      metroEnabled: this.metroEnabled,
+      travel: this.traffic.travel,
+      commute: this.commutes.snapshot(clock.hour + clock.minute / 60, this.traffic, this.pedestrians),
+      transit: this.buses.snapshot(this.services, this.traffic, this.roads),
+      housing: this.getHousingSummary(),
       roadCount: this.roads.segments.size,
       floodedRoadCount: this.floodedSegments.size,
       floodedTunnelCount,
@@ -1050,10 +1599,11 @@ export class WorldState {
       cableCarPassengerCount: this.cableCars.getActivePassengers(),
       demand: { ...this.demand },
       utilities: { ...this.services.utilities },
-      budget: this.economy.computeBudget(this.roads, this.zones, this.services),
-      clock: this.clock.getSnapshot(),
+      budget,
+      clock,
       weather: this.weather.getSnapshot(),
       emergency: this.emergency.getSnapshot(),
+      milestones: this.milestones.getSnapshot(),
       ai: this.ai.getSnapshot(),
       cheat: { ...this.cheat },
     };

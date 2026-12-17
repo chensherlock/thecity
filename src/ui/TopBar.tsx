@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  Award,
   Bot,
   CableCar,
   Car,
@@ -16,6 +17,7 @@ import {
   Compass,
   Droplets,
   FastForward,
+  FilePlus2,
   Flame,
   Footprints,
   MapPin,
@@ -103,6 +105,7 @@ export function TopBar() {
   const snapshot = useHudStore((s) => s.snapshot);
   const budgetOpen = useHudStore((s) => s.budgetOpen);
   const aiPanelOpen = useHudStore((s) => s.aiPanelOpen);
+  const policyPanelOpen = useHudStore((s) => s.policyPanelOpen);
   const cheatPanelOpen = useHudStore((s) => s.cheatPanelOpen);
   const saveModalOpen = useHudStore((s) => s.saveModalOpen);
   const overlayMode = useHudStore((s) => s.overlayMode);
@@ -119,13 +122,18 @@ export function TopBar() {
   const setSoundVolume = useHudStore((s) => s.setSoundVolume);
   const toggleBudgetPanel = useHudStore((s) => s.toggleBudgetPanel);
   const toggleAIPanel = useHudStore((s) => s.toggleAIPanel);
+  const togglePolicyPanel = useHudStore((s) => s.togglePolicyPanel);
   const toggleCheatPanel = useHudStore((s) => s.toggleCheatPanel);
   const toggleSaveModal = useHudStore((s) => s.toggleSaveModal);
+  const openStartMenu = useHudStore((s) => s.openStartMenu);
   const resetCamera = useHudStore((s) => s.resetCamera);
+  const [onMap, setOnMap] = useState(false);
+  const engine = useHudStore(s=>s.engine);
   const triggerIncident = useHudStore((s) => s.triggerIncident);
   const triggerDisaster = useHudStore((s) => s.triggerDisaster);
   const setAutoEventsEnabled = useHudStore((s) => s.setAutoEventsEnabled);
-  const focusCameraAt = useHudStore((s) => s.focusCameraAt);
+  const selectIncident = useHudStore((s) => s.selectIncident);
+  const selectDisaster = useHudStore((s) => s.selectDisaster);
   const [weatherMenuOpen, setWeatherMenuOpen] = useState(false);
   const [eventMenuOpen, setEventMenuOpen] = useState(false);
   const weatherMenuRef = useRef<HTMLDivElement>(null);
@@ -348,20 +356,29 @@ export function TopBar() {
           title="RCI 需求（住 / 商 / 工）"
         >
           {[
-            { key: 'R', value: demand.residential, color: 'bg-emerald-400' },
-            { key: 'C', value: demand.commercial, color: 'bg-sky-400' },
-            { key: 'I', value: demand.industrial, color: 'bg-amber-400' },
-          ].map((bar) => (
-            <div key={bar.key} className="flex flex-col items-center gap-0.5">
-              <div className="flex h-6 w-2.5 items-end overflow-hidden rounded-sm bg-stone-700/80">
-                <div
-                  className={`w-full rounded-t-sm transition-all duration-300 ${bar.color}`}
-                  style={{ height: `${Math.max(8, Math.round(bar.value * 100))}%` }}
-                />
+            { key: 'R', label: '住宅', value: demand.residential, color: 'bg-emerald-400' },
+            { key: 'C', label: '商業', value: demand.commercial, color: 'bg-sky-400' },
+            { key: 'I', label: '工業', value: demand.industrial, color: 'bg-amber-400' },
+          ].map(({ key, label, value, color }) => {
+            const percent = Math.round(value * 1000) / 10;
+            const hint = [
+              `${label}需求 ${percent > 0 ? '+' : ''}${percent}%（${value > 0.05 ? '已達新建需求門檻' : '未達新建需求門檻'}）`,
+              '中線為零，向上代表需求，向下代表供過於求。',
+              '新建需超過 5%，升至 2～3 級需超過 10%，4 級需超過 16%，5 級需超過 15%。',
+            ].join('\n');
+            return (
+              <div key={key} role="img" title={hint} aria-label={hint} className="flex flex-col items-center gap-0.5">
+                <div className="relative h-6 w-2.5 overflow-hidden rounded-sm bg-stone-700/80">
+                  <div
+                    className={`absolute w-full transition-[height] duration-300 ${value < 0 ? 'top-1/2 rounded-b-sm bg-rose-400' : `bottom-1/2 rounded-t-sm ${color}`}`}
+                    style={{ height: `${Math.abs(value) * 50}%` }}
+                  />
+                  <div className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-stone-100" />
+                </div>
+                <span className="text-[9px] font-semibold text-stone-300">{key}</span>
               </div>
-              <span className="text-[9px] font-semibold text-stone-300">{bar.key}</span>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -411,6 +428,27 @@ export function TopBar() {
         >
           <Bot className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">代理</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={togglePolicyPanel}
+          title={`城市里程碑與政策（${snapshot.milestones.currentTierLabel} · 已啟用 ${snapshot.milestones.activePolicies.length} 項政策）`}
+          className={`flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition ${
+            policyPanelOpen
+              ? 'bg-amber-400 text-stone-950 shadow-sm'
+              : snapshot.milestones.activePolicies.length > 0
+                ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/50 hover:bg-amber-500/30'
+                : 'bg-stone-800/80 text-stone-300 hover:bg-stone-700 hover:text-white'
+          }`}
+        >
+          <Award className="h-3.5 w-3.5" />
+          <span className="hidden 2xl:inline">政策</span>
+          {snapshot.milestones.activePolicies.length > 0 && (
+            <span className="font-mono text-[10px] tabular-nums">
+              {snapshot.milestones.activePolicies.length}
+            </span>
+          )}
         </button>
 
         <div ref={eventMenuRef} className="relative shrink-0">
@@ -466,7 +504,14 @@ export function TopBar() {
               </div>
 
               {emergency.activeDisaster && (
-                <div className="mb-2 flex items-center justify-between rounded-xl border border-rose-400/50 bg-rose-500/20 px-2.5 py-1.5 text-xs text-rose-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    selectDisaster();
+                    setEventMenuOpen(false);
+                  }}
+                  className="mb-2 flex w-full items-center justify-between rounded-xl border border-rose-400/50 bg-rose-500/20 px-2.5 py-1.5 text-left text-xs text-rose-100 transition hover:bg-rose-500/35"
+                >
                   <span className="flex items-center gap-1.5 font-semibold">
                     <AlertTriangle className="h-3.5 w-3.5 text-amber-300" />
                     天災：{emergency.activeDisaster.label}
@@ -474,7 +519,7 @@ export function TopBar() {
                   <span className="font-mono text-[11px] tabular-nums">
                     剩 {Math.ceil(emergency.activeDisaster.remainingSeconds)}s
                   </span>
-                </div>
+                </button>
               )}
 
               {emergency.activeIncidents.length > 0 && (
@@ -484,7 +529,7 @@ export function TopBar() {
                       key={inc.id}
                       type="button"
                       onClick={() => {
-                        focusCameraAt(inc.x, inc.z);
+                        selectIncident(inc.id);
                         setEventMenuOpen(false);
                       }}
                       className="flex w-full items-center justify-between rounded-lg bg-stone-800/90 px-2 py-1 text-left text-[11px] transition hover:bg-stone-700"
@@ -494,14 +539,30 @@ export function TopBar() {
                         {inc.label}
                       </span>
                       <span className="text-[10px] text-stone-300">
-                        {inc.status === 'on_scene'
-                          ? '現場處理中'
-                          : inc.status === 'dispatched'
-                            ? '出勤趕赴中'
-                            : inc.kind === 'fire'
-                              ? '待命（需消防局）'
-                              : inc.kind === 'accident'
-                                ? '待命（需醫院/診所）'
+                        {inc.kind === 'accident'
+                          ? inc.ambulancePhase === 'transporting'
+                            ? inc.policeOnScene
+                              ? '警指揮交通・送醫中'
+                              : '救護車送醫中'
+                            : inc.ambulancePhase === 'loading'
+                              ? inc.policeOnScene
+                                ? '警指揮交通・急救中'
+                                : '現場急救載運中'
+                              : inc.ambulancePhase === 'delivered'
+                                ? inc.policeOnScene
+                                  ? '傷患送達・警疏導中'
+                                  : '傷患已送醫'
+                                : inc.policeOnScene
+                                  ? '警指揮交通・待救護'
+                                  : inc.status === 'dispatched'
+                                    ? '警車/救護車趕赴中'
+                                    : '待命（需警局與醫院）'
+                          : inc.status === 'on_scene'
+                            ? '現場處理中'
+                            : inc.status === 'dispatched'
+                              ? '出勤趕赴中'
+                              : inc.kind === 'fire'
+                                ? '待命（需消防局）'
                                 : '待命（需警察局）'}
                       </span>
                     </button>
@@ -509,12 +570,19 @@ export function TopBar() {
                 </div>
               )}
 
-              <div className="mb-1 text-[10px] font-medium text-stone-400">緊急出勤演練</div>
+              <div className="mb-1 flex items-center justify-between text-[11px] text-stone-300">
+                緊急出勤演練
+                <button type="button" aria-pressed={onMap} onClick={()=>setOnMap(!onMap)}
+                  className="flex items-center gap-1 rounded bg-stone-700 px-2 py-1 aria-pressed:bg-teal-700">
+                  <MapPin size={12}/>地圖選點 {onMap ? '開' : '關'}
+                </button>
+              </div>
+              {onMap && <p className="mb-2 text-xs text-sky-200">選「事故」可點水面演練。陸路不通時，由渡輪碼頭派艇，或由停機坪、醫院、機場派直升機。</p>}
               <div className="mb-2 grid grid-cols-3 gap-1.5">
                 {(
                   [
                     { id: 'fire', label: '火災', icon: Flame, cls: 'text-orange-300' },
-                    { id: 'accident', label: '車禍', icon: Car, cls: 'text-amber-300' },
+                    { id: 'accident', label: onMap ? '事故' : '車禍', icon: Car, cls: 'text-amber-300' },
                     { id: 'crime', label: '犯罪', icon: ShieldAlert, cls: 'text-sky-300' },
                   ] as Array<{ id: IncidentKind; label: string; icon: typeof Flame; cls: string }>
                 ).map((item) => {
@@ -523,7 +591,11 @@ export function TopBar() {
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => triggerIncident(item.id)}
+                      onClick={() => {
+                        if (!onMap) return triggerIncident(item.id);
+                        setEventMenuOpen(false);
+                        engine?.placeIncident(item.id);
+                      }}
                       className="flex items-center justify-center gap-1 rounded-xl bg-stone-800/85 px-2 py-1.5 text-xs font-medium text-stone-200 transition hover:bg-stone-700 hover:text-white"
                     >
                       <Icon className={`h-3.5 w-3.5 ${item.cls}`} />
@@ -541,6 +613,16 @@ export function TopBar() {
                     { id: 'typhoon', label: '颱風暴潮', icon: CloudLightning, cls: 'text-cyan-300' },
                     { id: 'wildfire', label: '森林野火', icon: Trees, cls: 'text-rose-300' },
                     { id: 'tornado', label: '極端龍捲風', icon: Wind, cls: 'text-slate-200' },
+                    ...(snapshot.terrainType === 'volcano'
+                      ? [
+                          {
+                            id: 'volcano_eruption' as DisasterKind,
+                            label: '火山噴發',
+                            icon: Flame,
+                            cls: 'text-orange-400',
+                          },
+                        ]
+                      : []),
                   ] as Array<{ id: DisasterKind; label: string; icon: typeof Wind; cls: string }>
                 ).map((item) => {
                   const Icon = item.icon;
@@ -761,6 +843,16 @@ export function TopBar() {
 
         <button
           type="button"
+          onClick={openStartMenu}
+          title="開新局（建立新城市）"
+          className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-stone-800/80 px-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-400 hover:text-stone-950"
+        >
+          <FilePlus2 className="h-3.5 w-3.5" />
+          <span>開新局</span>
+        </button>
+
+        <button
+          type="button"
           onClick={toggleSaveModal}
           title="存檔與讀檔"
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
@@ -785,6 +877,15 @@ export function TopBar() {
           {fps} FPS
         </div>
       </div>
+
+      {snapshot.milestones.latestNotification && (
+        <div className="pointer-events-none fixed left-1/2 top-16 z-30 -translate-x-1/2">
+          <div className="flex items-center gap-2 rounded-full border border-amber-300/70 bg-stone-900/92 px-4 py-1.5 text-xs font-semibold text-amber-200 shadow-xl backdrop-blur-md">
+            <Award className="h-4 w-4 text-amber-300" />
+            <span>{snapshot.milestones.latestNotification}</span>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

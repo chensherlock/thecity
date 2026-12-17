@@ -2,7 +2,7 @@ import type { TerrainData } from '../TerrainData';
 import { evalQuadBezier, evalQuadBezierTangent } from './BezierMath';
 import { getNodeDeckY, getRoadDeckSampleY } from './RoadElevation';
 import type { RoadGraph } from './RoadGraph';
-import { ROAD_SPECS, type RoadType, type Vec2 } from './RoadTypes';
+import { BRIDGE_STYLE_SPECS, ROAD_SPECS, type RoadType, type Vec2 } from './RoadTypes';
 
 export interface LaneSample {
   x: number;
@@ -32,6 +32,7 @@ export interface DirectedLane {
   samples: LaneSample[];
   outgoing: string[];
   incoming: string[];
+  incidentDelay?: number;
   congestion: number;
 }
 
@@ -153,7 +154,8 @@ function computeIntersectionControl(
     const dx = outPoint.x - inPoint.x;
     const dz = outPoint.z - inPoint.z;
     const t = (dx * outDir.z - dz * outDir.x) / det;
-    if (t > 0 && t < 18) {
+    const s = (inDir.x * dz - inDir.z * dx) / det;
+    if (t > 0 && t < 18 && s > 0 && s < 18) {
       const ix = inPoint.x + inDir.x * t;
       const iz = inPoint.z + inDir.z * t;
       if (Math.hypot(ix - nodeCenter.x, iz - nodeCenter.z) < 16) {
@@ -234,6 +236,7 @@ export class LaneGraph {
         const offset = offsets[laneIdx];
 
         for (const dir of [1, -1] as const) {
+          if (seg.oneWay && seg.oneWay !== dir) continue;
           const laneId = `${seg.id}_d${dir}_l${laneIdx}`;
           const samples: LaneSample[] = [];
           let accum = 0;
@@ -302,7 +305,12 @@ export class LaneGraph {
             toNodeId,
             direction: dir,
             laneIndex: laneIdx,
-            speedLimit: spec.speedLimit,
+            speedLimit:
+              Math.round(
+                spec.speedLimit *
+                  (seg.bridgeStyle ? BRIDGE_STYLE_SPECS[seg.bridgeStyle].speedMultiplier : 1) *
+                  10,
+              ) / 10,
             length: Math.max(0.5, accum),
             startPoint,
             endPoint,
@@ -330,8 +338,11 @@ export class LaneGraph {
       const hubY = terrain ? getNodeDeckY(nodeId, roads, terrain) : undefined;
 
       for (const inc of inList) {
+        const source = roads.segments.get(inc.lane.segmentId!)!;
+        const banned = source.bannedTurns?.[nodeId === source.startNodeId ? 'start' : 'end'];
         for (const out of outList) {
           if (inc.lane.isMetro !== out.lane.isMetro) continue;
+          if (banned?.includes(out.lane.segmentId!)) continue;
           if (deg >= 2) {
             if (inc.lane.segmentId === out.lane.segmentId) continue;
             // When 4-lane meets 2-lane, map outer/inner lanes cleanly without N*M explosion
@@ -348,6 +359,8 @@ export class LaneGraph {
 
           const p0 = inc.lane.endPoint;
           const p2 = out.lane.startPoint;
+          const span = Math.hypot(p2.x - p0.x, p2.z - p0.z);
+          const uTurnExt = Math.max(2.4, span * 0.65);
           const p1 =
             deg >= 2
               ? computeIntersectionControl(p0, inc.endDir, p2, out.startDir, {
@@ -355,13 +368,14 @@ export class LaneGraph {
                   z: node.z,
                 })
               : {
-                  x: (p0.x + p2.x) * 0.5 + inc.endDir.x * 2.4,
-                  z: (p0.z + p2.z) * 0.5 + inc.endDir.z * 2.4,
+                  x: (p0.x + p2.x) * 0.5 + inc.endDir.x * uTurnExt,
+                  z: (p0.z + p2.z) * 0.5 + inc.endDir.z * uTurnExt,
                 };
 
           const startY = inc.lane.samples[inc.lane.samples.length - 1]?.y ?? 2.34;
           const endY = out.lane.samples[0]?.y ?? 2.34;
-          const { samples, length } = buildCurveSamples(p0, p1, p2, startY, endY, hubY);
+          const safeHubY = hubY !== undefined ? Math.max(hubY, Math.max(startY, endY)) : undefined;
+          const { samples, length } = buildCurveSamples(p0, p1, p2, startY, endY, safeHubY);
           const connId = `c_${nodeId}_${inc.lane.id}__${out.lane.id}`;
           const conn: DirectedLane = {
             id: connId,

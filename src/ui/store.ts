@@ -1,5 +1,10 @@
+import { EMPTY_ACTIVITIES } from '../sim/traffic/CityActivities';
+import { EMPTY_PARKING } from '../sim/traffic/CommuteParking';
+import { EMPTY_DAY } from '../sim/traffic/DailyTravel';
+import { EMPTY_COMMUTE } from '../sim/traffic/CommuteTypes';
 import { create } from 'zustand';
 import type { GameEngine, InspectorData } from '../engine/GameEngine';
+import type { StoredSaveEntry } from '../sim/SaveStorage';
 import type { DayNightMode } from '../engine/LightingRig';
 import type { ToolStatus } from '../engine/ToolController';
 import type { SimSpeed } from '../sim/SimClock';
@@ -15,6 +20,7 @@ import type {
   RealCityImportSummary,
 } from '../sim/realworld/RealCityBuilder';
 import type { DisasterKind, IncidentKind } from '../sim/EmergencySystem';
+import { CITY_MILESTONES, type PolicyId } from '../sim/MilestonePolicySystem';
 import type { WeatherMode } from '../sim/WeatherSystem';
 import type {
   ActiveTool,
@@ -24,8 +30,8 @@ import type {
   WorldSnapshot,
 } from '../sim/WorldState';
 import type { RoadRouteSuggestion } from '../sim/road/RoadRoutePlanner';
-import type { RoadDrawMode } from '../sim/road/RoadTypes';
-import type { OverlayMode, TaxRates } from '../sim/services/ServiceTypes';
+import type { BridgeStyle, RoadDrawMode } from '../sim/road/RoadTypes';
+import type { DomeEventKind, OverlayMode, TaxRates } from '../sim/services/ServiceTypes';
 import type { ZoneBrushMode, ZoneBrushSize } from '../sim/zoning/ZoneTypes';
 
 interface HudState {
@@ -34,6 +40,7 @@ interface HudState {
   activeTool: ActiveTool;
   roadDrawMode: RoadDrawMode;
   bridgeHeightOffset: number;
+  bridgeStyle: BridgeStyle;
   roadSuggestions: RoadRouteSuggestion[];
   highlightedSuggestionId: string | null;
   choosingRoadSuggestion: boolean;
@@ -47,8 +54,10 @@ interface HudState {
   soundMuted: boolean;
   soundVolume: number;
   startMenuOpen: boolean;
+  previousCityBackup: StoredSaveEntry | null;
   budgetOpen: boolean;
   aiPanelOpen: boolean;
+  policyPanelOpen: boolean;
   cheatPanelOpen: boolean;
   saveModalOpen: boolean;
   toolStatus: ToolStatus | null;
@@ -56,6 +65,7 @@ interface HudState {
   snapshot: WorldSnapshot;
   attachEngine: (engine: GameEngine) => () => void;
   openStartMenu: () => void;
+  cancelStartMenu: () => void;
   previewMapConfig: (terrainType: TerrainPreset, mapSize: MapSizeOption, seed?: number) => void;
   startNewCity: (config: NewCityConfig) => void;
   previewRealCity: (
@@ -70,16 +80,22 @@ interface HudState {
   setActiveTool: (tool: ActiveTool) => void;
   setRoadDrawMode: (mode: RoadDrawMode) => void;
   setBridgeHeightOffset: (offset: number) => void;
+  setBridgeStyle: (style: BridgeStyle) => void;
   hoverRoadSuggestion: (id: string | null) => void;
   applyRoadSuggestion: (id: string) => void;
   cancelRoadSuggestions: () => void;
   setSelectedBridgeHeight: (offset: number) => void;
+  setSelectedBridgeStyle: (style: BridgeStyle) => void;
+  smoothSelectedRoadJunctions: () => void;
   toggleTunnelXray: () => void;
   demolishSelectedRoad: () => void;
   triggerIncident: (kind: IncidentKind) => void;
   triggerDisaster: (kind: DisasterKind) => void;
   setAutoEventsEnabled: (enabled: boolean) => void;
   focusCameraAt: (x: number, z: number) => void;
+  selectIncident: (incidentId: string) => void;
+  selectDisaster: () => void;
+  followVehicleById: (vehicleId: string) => void;
   setZoneBrushMode: (mode: ZoneBrushMode) => void;
   setZoneBrushSize: (size: ZoneBrushSize) => void;
   setTerraformBrushSize: (size: TerraformBrushSize) => void;
@@ -92,6 +108,9 @@ interface HudState {
   toggleBudgetPanel: () => void;
   toggleAIPanel: () => void;
   closeAIPanel: () => void;
+  togglePolicyPanel: () => void;
+  closePolicyPanel: () => void;
+  togglePolicy: (id: PolicyId) => void;
   toggleCheatPanel: () => void;
   toggleSaveModal: () => void;
   closeAllPanels: () => void;
@@ -111,6 +130,13 @@ interface HudState {
   cycleSelectedBuildingVariant: () => void;
   demolishSelectedBuilding: () => void;
   demolishSelectedService: () => void;
+  setSelectedDomeEvent: (event: DomeEventKind) => void;
+  commandEmergencyUnitToIncident: (
+    incidentId: string,
+    unitKind: 'police_car' | 'ambulance' | 'fire_truck',
+  ) => void;
+  commandSelectedVehicleToIncident: (incidentId: string) => void;
+  toggleManualVehicleCommand: () => void;
   resetCamera: () => void;
 }
 
@@ -125,6 +151,14 @@ const initialSnapshot: WorldSnapshot = {
   weeklyIncome: 0,
   population: 0,
   happiness: 76,
+  congestion: 0,
+  activities: EMPTY_ACTIVITIES,
+  metroEnabled: false,
+  commute: EMPTY_COMMUTE,
+  parking: EMPTY_PARKING,
+  travel: { ...EMPTY_DAY, delayed: 0, waiting: 0 },
+  transit: { stops: [], routes: [], bottlenecks: [] },
+  housing: { capacity: 0, vacant: 0, abandoned: 0, declining: 0, netMigration: 0 },
   roadCount: 0,
   floodedRoadCount: 0,
   floodedTunnelCount: 0,
@@ -152,6 +186,8 @@ const initialSnapshot: WorldSnapshot = {
   },
   budget: {
     taxRates: { residential: 9, commercial: 9, industrial: 9 },
+    filledJobs: 0,
+    totalJobs: 0,
     taxIncomeR: 0,
     taxIncomeC: 0,
     taxIncomeI: 0,
@@ -196,8 +232,18 @@ const initialSnapshot: WorldSnapshot = {
     autoEventsEnabled: true,
     activeIncidents: [],
     activeDisaster: null,
+    lavaFlows: [],
     resolvedCount: 0,
     shakeIntensity: 0,
+  },
+  milestones: {
+    currentTierLabel: '新興開拓地',
+    currentTier: 0,
+    unlockedIds: [],
+    nextMilestone: CITY_MILESTONES[0],
+    activePolicies: [],
+    weeklyPolicyUpkeep: 0,
+    latestNotification: null,
   },
   ai: {
     config: {
@@ -228,6 +274,7 @@ export const useHudStore = create<HudState>((set, get) => ({
   activeTool: 'select',
   roadDrawMode: 'straight',
   bridgeHeightOffset: 0,
+  bridgeStyle: 'cable_stayed',
   roadSuggestions: [],
   highlightedSuggestionId: null,
   choosingRoadSuggestion: false,
@@ -241,8 +288,10 @@ export const useHudStore = create<HudState>((set, get) => ({
   soundMuted: false,
   soundVolume: 0.7,
   startMenuOpen: true,
+  previousCityBackup: null,
   budgetOpen: false,
   aiPanelOpen: false,
+  policyPanelOpen: false,
   cheatPanelOpen: false,
   saveModalOpen: false,
   toolStatus: null,
@@ -258,6 +307,7 @@ export const useHudStore = create<HudState>((set, get) => ({
         snapshot,
         roadDrawMode,
         bridgeHeightOffset,
+        bridgeStyle,
         roadSuggestions,
         highlightedSuggestionId,
         choosingRoadSuggestion,
@@ -279,6 +329,7 @@ export const useHudStore = create<HudState>((set, get) => ({
           snapshot,
           roadDrawMode,
           bridgeHeightOffset,
+          bridgeStyle,
           roadSuggestions,
           highlightedSuggestionId,
           choosingRoadSuggestion,
@@ -298,20 +349,46 @@ export const useHudStore = create<HudState>((set, get) => ({
     );
     return () => {
       unsub();
-      set({ engine: null });
+      set({ engine: null, previousCityBackup: null });
     };
   },
 
   openStartMenu: () => {
+    const { engine, startMenuOpen, previousCityBackup } = get();
+    let backup = previousCityBackup;
+    if (!startMenuOpen && engine) {
+      try {
+        backup = engine.captureAutoSave();
+      } catch {
+        backup = null;
+      }
+    }
     set({
       startMenuOpen: true,
+      previousCityBackup: backup,
       saveModalOpen: false,
       budgetOpen: false,
       aiPanelOpen: false,
+      policyPanelOpen: false,
       cheatPanelOpen: false,
       activeTool: 'select',
     });
-    get().engine?.setStartMenuActive(true);
+    engine?.setStartMenuActive(true);
+  },
+
+  cancelStartMenu: () => {
+    const { engine, previousCityBackup } = get();
+    if (!engine || !previousCityBackup) return;
+    engine.loadWorldState(previousCityBackup.data);
+    const speed = previousCityBackup.meta.speed;
+    if (speed !== undefined && [0, 1, 2, 4, 8, 16].includes(speed)) {
+      engine.setSpeed(speed);
+    }
+    set({
+      startMenuOpen: false,
+      previousCityBackup: null,
+      saveModalOpen: false,
+    });
   },
 
   previewMapConfig: (terrainType, mapSize, seed) => {
@@ -322,9 +399,11 @@ export const useHudStore = create<HudState>((set, get) => ({
     get().engine?.startNewCity(config);
     set({
       startMenuOpen: false,
+      previousCityBackup: null,
       saveModalOpen: false,
       budgetOpen: false,
       aiPanelOpen: false,
+      policyPanelOpen: false,
       cheatPanelOpen: false,
       activeTool: 'select',
     });
@@ -338,9 +417,11 @@ export const useHudStore = create<HudState>((set, get) => ({
     const summary = get().engine?.startRealCity(data, config) ?? null;
     set({
       startMenuOpen: false,
+      previousCityBackup: null,
       saveModalOpen: false,
       budgetOpen: false,
       aiPanelOpen: false,
+      policyPanelOpen: false,
       cheatPanelOpen: false,
       activeTool: 'select',
     });
@@ -366,6 +447,11 @@ export const useHudStore = create<HudState>((set, get) => ({
     get().engine?.setBridgeHeightOffset(offset);
   },
 
+  setBridgeStyle: (style) => {
+    set({ bridgeStyle: style });
+    get().engine?.setBridgeStyle(style);
+  },
+
   hoverRoadSuggestion: (id) => {
     get().engine?.hoverRoadSuggestion(id);
   },
@@ -380,6 +466,14 @@ export const useHudStore = create<HudState>((set, get) => ({
 
   setSelectedBridgeHeight: (offset) => {
     get().engine?.setSelectedBridgeHeight(offset);
+  },
+
+  setSelectedBridgeStyle: (style) => {
+    get().engine?.setSelectedBridgeStyle(style);
+  },
+
+  smoothSelectedRoadJunctions: () => {
+    get().engine?.smoothSelectedRoadJunctions();
   },
 
   toggleTunnelXray: () => {
@@ -404,6 +498,18 @@ export const useHudStore = create<HudState>((set, get) => ({
 
   focusCameraAt: (x, z) => {
     get().engine?.focusCameraAt(x, z);
+  },
+
+  selectIncident: (incidentId) => {
+    get().engine?.selectIncident(incidentId);
+  },
+
+  selectDisaster: () => {
+    get().engine?.selectDisaster();
+  },
+
+  followVehicleById: (vehicleId) => {
+    get().engine?.followVehicleById(vehicleId);
   },
 
   setZoneBrushMode: (mode) => {
@@ -468,6 +574,22 @@ export const useHudStore = create<HudState>((set, get) => ({
     set({ aiPanelOpen: false });
   },
 
+  togglePolicyPanel: () => {
+    set((s) => ({
+      policyPanelOpen: !s.policyPanelOpen,
+      budgetOpen: !s.policyPanelOpen ? false : s.budgetOpen,
+      cheatPanelOpen: !s.policyPanelOpen ? false : s.cheatPanelOpen,
+    }));
+  },
+
+  closePolicyPanel: () => {
+    set({ policyPanelOpen: false });
+  },
+
+  togglePolicy: (id) => {
+    get().engine?.togglePolicy(id);
+  },
+
   toggleCheatPanel: () => {
     set((s) => ({
       cheatPanelOpen: !s.cheatPanelOpen,
@@ -483,6 +605,7 @@ export const useHudStore = create<HudState>((set, get) => ({
     set({
       budgetOpen: false,
       aiPanelOpen: false,
+      policyPanelOpen: false,
       cheatPanelOpen: false,
       saveModalOpen: false,
     });
@@ -524,6 +647,7 @@ export const useHudStore = create<HudState>((set, get) => ({
     get().engine?.loadWorldState(data);
     set({
       startMenuOpen: false,
+      previousCityBackup: null,
       saveModalOpen: false,
     });
   },
@@ -554,6 +678,22 @@ export const useHudStore = create<HudState>((set, get) => ({
 
   demolishSelectedService: () => {
     get().engine?.demolishSelectedService();
+  },
+
+  setSelectedDomeEvent: (event) => {
+    get().engine?.setSelectedDomeEvent(event);
+  },
+
+  commandEmergencyUnitToIncident: (incidentId, unitKind) => {
+    get().engine?.commandEmergencyUnitToIncident(incidentId, unitKind);
+  },
+
+  commandSelectedVehicleToIncident: (incidentId) => {
+    get().engine?.commandSelectedVehicleToIncident(incidentId);
+  },
+
+  toggleManualVehicleCommand: () => {
+    get().engine?.toggleManualVehicleCommand();
   },
 
   resetCamera: () => {

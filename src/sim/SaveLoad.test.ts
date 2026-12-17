@@ -1,8 +1,36 @@
 import { describe, expect, it } from 'vitest';
 import { parseImportedWorldJson } from './SaveStorage';
+import legacyRegion from '../../examples/region.json';
 import { WorldState } from './WorldState';
 
 describe('WorldState serialization & reset', () => {
+  it('loads the active city from an old regional save and writes only core simulation data', () => {
+    const world = new WorldState();
+    const raw = JSON.stringify(legacyRegion);
+    const original = parseImportedWorldJson(raw);
+    world.deserialize(original);
+    expect(world.cityName).toBe(original.cityName);
+    expect(world.treasury).toBe(original.treasury);
+    expect(world.roads.segments.size).toBe(original.roads.segments.length);
+    expect(world.services.buildings.size).toBe(original.services.length);
+    expect(world.zones.buildings.size).toBe(original.zones.buildings.length);
+    const first = world.serialize();
+    expect(JSON.stringify(first).length).toBeLessThan(raw.length);
+    for (const key of ['districts', 'households', 'registry', 'market', 'firms', 'justice', 'elections',
+      'cycle', 'stocks', 'economicHistory', 'renewal', 'society', 'energy', 'climate']) {
+      expect(first).not.toHaveProperty(key);
+    }
+    expect(first.traffic).not.toHaveProperty('land');
+    expect(first.traffic?.activities).not.toHaveProperty('supply');
+    expect(first.airTraffic).not.toHaveProperty('intercity');
+    expect(first.pedestrians).not.toHaveProperty('outings');
+    expect(first.traffic?.vehicles.every(([, v]) => !('landLink' in v))).toBe(true);
+    world.deserialize(parseImportedWorldJson(JSON.stringify(first)));
+    world.step(0.1);
+    expect(world.population).toBeGreaterThan(0);
+    expect(world.getSnapshot().commute.workers).toBeGreaterThan(0);
+  });
+
   it('round-trips full city state via JSON and prevents ID collisions after load', () => {
     const world = new WorldState();
     world.setCityName('新星港灣');
@@ -44,7 +72,7 @@ describe('WorldState serialization & reset', () => {
     expect(snapAfter.utilities.powerSupply).toBe(snapBefore.utilities.powerSupply);
 
     // Building additional roads/services after load should not collide with restored IDs
-    const extraRoad = restored.buildRoad({ x: -55, z: -16 }, { x: -55, z: 0 }, { x: -55, z: 16 }, 'road_2lane');
+    const extraRoad = restored.buildRoad({ x: -65, z: -16 }, { x: -65, z: 0 }, { x: -65, z: 16 }, 'road_2lane');
     expect(extraRoad.ok).toBe(true);
     expect(restored.roads.segments.size).toBeGreaterThan(snapBefore.roadCount);
 

@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
 import type { WeatherSnapshot } from '../sim/WeatherSystem';
 
+const NIGHT_RAIN_COLOR = new THREE.Color(0x4b6384);
+const NIGHT_SNOW_COLOR = new THREE.Color(0x647a99);
+const NIGHT_HAIL_COLOR = new THREE.Color(0x556b8a);
+const NIGHT_WIND_COLOR = new THREE.Color(0x475569);
+
 interface CloudRecord {
   x: number;
   y: number;
@@ -279,7 +284,7 @@ export class WeatherRenderer {
     this.group.add(this.cloudMesh);
 
     // 2) Rain streak instanced geometry
-    this.rainGeo = new THREE.BoxGeometry(0.08, 3.2, 0.08);
+    this.rainGeo = new THREE.BoxGeometry(0.045, 2.4, 0.045);
     this.rainMat = new THREE.MeshBasicMaterial({
       color: 0xcbe8ff,
       transparent: true,
@@ -302,7 +307,7 @@ export class WeatherRenderer {
     this.group.add(this.rainMesh);
 
     // 3) Swirling snowflakes
-    this.snowGeo = new THREE.SphereGeometry(0.14, 8, 6);
+    this.snowGeo = new THREE.SphereGeometry(0.095, 6, 5);
     this.snowMat = new THREE.MeshBasicMaterial({
       color: 0xf8fcff,
       transparent: true,
@@ -347,7 +352,7 @@ export class WeatherRenderer {
     this.group.add(this.hailMesh);
 
     // 5) Wind-blown leaves / blossom petals
-    this.windGeo = new THREE.PlaneGeometry(0.45, 0.24);
+    this.windGeo = new THREE.PlaneGeometry(0.28, 0.16);
     this.windMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
@@ -553,6 +558,7 @@ export class WeatherRenderer {
     this.cloudMesh.count = visibleClouds;
     if (visibleClouds > 0) this.cloudMesh.instanceMatrix.needsUpdate = true;
 
+    const nightDim = 1 - nightFactor * 0.58;
     // Rain particles around camera target
     const activeRain =
       weather.rainIntensity > 0.03
@@ -561,7 +567,8 @@ export class WeatherRenderer {
 
     if (activeRain > 0) {
       const slant = weather.windStrength * 0.16;
-      this.rainMat.opacity = 0.22 + weather.rainIntensity * 0.34;
+      this.rainMat.color.setHex(0xcbe8ff).lerp(NIGHT_RAIN_COLOR, nightFactor * 0.72);
+      this.rainMat.opacity = (0.18 + weather.rainIntensity * 0.28) * nightDim;
       for (let i = 0; i < activeRain; i++) {
         const r = this.rainDrops[i];
         r.y -= r.speed * dt;
@@ -587,7 +594,8 @@ export class WeatherRenderer {
         ? Math.min(this.snowMaxCount, Math.round(weather.snowIntensity * this.snowMaxCount))
         : 0;
     if (activeSnow > 0) {
-      this.snowMat.opacity = 0.4 + weather.snowIntensity * 0.5;
+      this.snowMat.color.setHex(0xf8fcff).lerp(NIGHT_SNOW_COLOR, nightFactor * 0.72);
+      this.snowMat.opacity = (0.35 + weather.snowIntensity * 0.42) * nightDim;
       const windX = weather.windStrength * 14.0;
       for (let i = 0; i < activeSnow; i++) {
         const s = this.snowFlakes[i];
@@ -617,7 +625,8 @@ export class WeatherRenderer {
         ? Math.min(this.hailMaxCount, Math.round(weather.hailIntensity * this.hailMaxCount))
         : 0;
     if (activeHail > 0) {
-      this.hailMat.opacity = 0.45 + weather.hailIntensity * 0.4;
+      this.hailMat.color.setHex(0xdbeafe).lerp(NIGHT_HAIL_COLOR, nightFactor * 0.72);
+      this.hailMat.opacity = (0.38 + weather.hailIntensity * 0.36) * nightDim;
       for (let i = 0; i < activeHail; i++) {
         const h = this.hailPellets[i];
         h.y -= h.speed * dt;
@@ -643,7 +652,8 @@ export class WeatherRenderer {
         ? Math.min(this.windMaxCount, Math.round(weather.windParticles * this.windMaxCount))
         : 0;
     if (activeWind > 0) {
-      this.windMat.opacity = 0.35 + weather.windParticles * 0.5;
+      this.windMat.color.setHex(0xffffff).lerp(NIGHT_WIND_COLOR, nightFactor * 0.75);
+      this.windMat.opacity = (0.3 + weather.windParticles * 0.42) * nightDim;
       for (let i = 0; i < activeWind; i++) {
         const w = this.windLeaves[i];
         w.ox += w.speed * (0.65 + weather.windStrength) * dt;
@@ -669,13 +679,13 @@ export class WeatherRenderer {
       this.windMesh.count = 0;
     }
 
-    // Sunshower atmospheric spectral rainbow arc high across distant skyline
-    const rainbowOpacity = weather.rainbowFactor * Math.max(0.08, 1 - nightFactor * 0.9);
+    // Sunshower atmospheric spectral rainbow arc high across distant horizon (outside playable city)
+    const rainbowOpacity = weather.rainbowFactor * Math.max(0, 1 - nightFactor * 1.8);
     if (rainbowOpacity > 0.01) {
       this.rainbowGroup.visible = true;
-      const distZ = Math.max(155, worldHalfSize * 0.88);
-      this.rainbowGroup.position.set(cameraTarget.x * 0.45, -26, cameraTarget.z * 0.45 - distZ);
-      this.rainbowGroup.rotation.set(-0.08, Math.PI * 0.14, 0);
+      const distZ = Math.max(240, worldHalfSize + 135);
+      this.rainbowGroup.position.set(cameraTarget.x * 0.35, -18, cameraTarget.z * 0.35 - distZ);
+      this.rainbowGroup.rotation.set(-0.06, Math.PI * 0.14, 0);
       this.rainbowMat.uniforms.uOpacity.value = rainbowOpacity;
     } else {
       this.rainbowGroup.visible = false;

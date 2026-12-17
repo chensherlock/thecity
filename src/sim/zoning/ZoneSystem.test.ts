@@ -59,7 +59,7 @@ describe('LotGenerator & ZoneSystem', () => {
     expect(roadRes.ok).toBe(true);
 
     world.placeService({ x: -55, z: -18 }, 'power');
-    world.placeService({ x: -42, z: -18 }, 'water');
+    expect(world.placeService({ x: -42, z: -18 }, 'water_well').ok).toBe(true);
 
     world.paintZone({ x: -45, z: 0 }, 16, 'residential');
     world.paintZone({ x: -12, z: 0 }, 10, 'commercial');

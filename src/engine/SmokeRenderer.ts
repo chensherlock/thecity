@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { WorldSmokeEmitter } from '../assets/SmokeTypes';
 
+const SMOKE_FADE_COLOR = new THREE.Color(0xf8fafc);
+
 interface SmokeParticle {
   active: boolean;
   x: number;
@@ -158,7 +160,7 @@ export class SmokeRenderer {
       dummy.updateMatrix();
       this.mesh.setMatrixAt(activeCount, dummy.matrix);
 
-      col.setHex(p.colorHex).lerp(new THREE.Color(0xf8fafc), life * 0.4);
+      col.setHex(p.colorHex).lerp(SMOKE_FADE_COLOR, life * 0.4);
       this.mesh.setColorAt(activeCount, col);
       activeCount += 1;
     }

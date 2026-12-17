@@ -66,8 +66,9 @@ export class SimClock {
 
     let steps = 0;
     const maxStepsPerFrame = Math.max(8, this.speed);
-    while (this.accumulator >= SimClock.FIXED_DT && steps < maxStepsPerFrame) {
-      this.accumulator -= SimClock.FIXED_DT;
+    // Repeated subtraction at 16x can leave 0.0999999999999998s for the last tick.
+    while (this.accumulator + 1e-12 >= SimClock.FIXED_DT && steps < maxStepsPerFrame) {
+      this.accumulator = Math.max(0, this.accumulator - SimClock.FIXED_DT);
       this.tickCount += 1;
       onTick(SimClock.FIXED_DT, this.tickCount);
       steps += 1;
@@ -84,7 +85,7 @@ export class SimClock {
     const dayTicks = totalTicks % SimClock.TICKS_PER_DAY;
     const dayProgress = dayTicks / SimClock.TICKS_PER_DAY;
 
-    const totalMinutes = Math.floor(dayProgress * 24 * 60);
+    const totalMinutes = Math.floor((dayTicks * 1440) / SimClock.TICKS_PER_DAY);
     const hour = Math.floor(totalMinutes / 60);
     const minute = totalMinutes % 60;
 

@@ -8,13 +8,20 @@ export type ServiceType =
   | 'water_treatment'
   | 'desalination_plant'
   | 'water_well'
+  | 'moisture_collector'
   | 'incinerator'
   | 'bus_stop'
+  | 'parking_lot'
+  | 'parking_garage'
   | 'metro_station'
   | 'ferry_pier'
+  | 'lighthouse'
   | 'cable_car_station'
   | 'helipad'
   | 'airport'
+  | 'airport_runway'
+  | 'airport_terminal'
+  | 'airport_tower'
   | 'fire'
   | 'police'
   | 'clinic'
@@ -22,6 +29,7 @@ export type ServiceType =
   | 'school'
   | 'university'
   | 'stadium'
+  | 'dome'
   | 'city_hall'
   | 'skyscraper'
   | 'skyscraper_twin'
@@ -46,6 +54,7 @@ export interface ServiceSpec {
   utilityRadius?: number;
   powerOutput: number;
   waterOutput: number;
+  waterStorage?: number;
   wasteOutput?: number;
   size: number;
   landValueBonus: number;
@@ -118,20 +127,21 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     utilityRadius: 220,
     powerOutput: 950,
     waterOutput: 0,
-    size: 12.2,
+    size: 17.0,
     landValueBonus: -16,
     requiresRoad: true,
     pollutionRadius: 34,
     category: 'power',
   },
   water: {
-    label: '水塔',
+    label: '水塔（僅儲水）',
     cost: 2200,
     upkeep: 45,
     coverageRadius: 0,
-    utilityRadius: 115,
+    utilityRadius: 125,
     powerOutput: 0,
-    waterOutput: 120,
+    waterOutput: 0,
+    waterStorage: 240,
     size: 7.4,
     landValueBonus: 0,
     requiresRoad: false,
@@ -166,15 +176,28 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     category: 'utility',
   },
   water_well: {
-    label: '水井',
+    label: '地下水井',
     cost: 950,
     upkeep: 18,
     coverageRadius: 0,
-    utilityRadius: 72,
+    utilityRadius: 85,
     powerOutput: 0,
-    waterOutput: 45,
+    waterOutput: 75,
     size: 5.4,
     landValueBonus: 2,
+    requiresRoad: false,
+    category: 'utility',
+  },
+  moisture_collector: {
+    label: '水分收集器',
+    cost: 1650,
+    upkeep: 32,
+    coverageRadius: 0,
+    utilityRadius: 95,
+    powerOutput: 0,
+    waterOutput: 90,
+    size: 6.4,
+    landValueBonus: 3,
     requiresRoad: false,
     category: 'utility',
   },
@@ -202,6 +225,30 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     waterOutput: 0,
     size: 6.0,
     landValueBonus: 10,
+    requiresRoad: true,
+    category: 'transit',
+  },
+  parking_lot: {
+    label: '平面停車場',
+    cost: 1400,
+    upkeep: 22,
+    coverageRadius: 78,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 12.0,
+    landValueBonus: 10,
+    requiresRoad: true,
+    category: 'transit',
+  },
+  parking_garage: {
+    label: '立體停車場',
+    cost: 4200,
+    upkeep: 65,
+    coverageRadius: 128,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 11.2,
+    landValueBonus: 18,
     requiresRoad: true,
     category: 'transit',
   },
@@ -258,13 +305,50 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     label: '城市機場',
     cost: 18000,
     upkeep: 340,
+    coverageRadius: 240,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 28.0,
+    landValueBonus: 24,
+    requiresRoad: true,
+    pollutionRadius: 28,
+    category: 'transit',
+  },
+  airport_runway: {
+    label: '機場跑道',
+    cost: 9000,
+    upkeep: 140,
+    coverageRadius: 160,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 16.0,
+    landValueBonus: 12,
+    requiresRoad: false,
+    pollutionRadius: 24,
+    category: 'transit',
+  },
+  airport_terminal: {
+    label: '機場航廈',
+    cost: 7500,
+    upkeep: 120,
     coverageRadius: 220,
     powerOutput: 0,
     waterOutput: 0,
     size: 18.0,
-    landValueBonus: 22,
+    landValueBonus: 26,
     requiresRoad: true,
-    pollutionRadius: 28,
+    category: 'transit',
+  },
+  airport_tower: {
+    label: '機場塔台',
+    cost: 4800,
+    upkeep: 80,
+    coverageRadius: 240,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 9.0,
+    landValueBonus: 14,
+    requiresRoad: false,
     category: 'transit',
   },
   fire: {
@@ -310,7 +394,7 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     coverageRadius: 165,
     powerOutput: 0,
     waterOutput: 0,
-    size: 11.8,
+    size: 16.0,
     landValueBonus: 20,
     requiresRoad: true,
     category: 'civic',
@@ -334,7 +418,7 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     coverageRadius: 185,
     powerOutput: 0,
     waterOutput: 0,
-    size: 13.6,
+    size: 18.0,
     landValueBonus: 32,
     requiresRoad: true,
     category: 'civic',
@@ -343,11 +427,23 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     label: '市民體育場',
     cost: 12000,
     upkeep: 240,
-    coverageRadius: 195,
+    coverageRadius: 210,
     powerOutput: 0,
     waterOutput: 0,
-    size: 15.2,
-    landValueBonus: 34,
+    size: 22.0,
+    landValueBonus: 36,
+    requiresRoad: true,
+    category: 'civic',
+  },
+  dome: {
+    label: '城市巨蛋',
+    cost: 16500,
+    upkeep: 300,
+    coverageRadius: 245,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 24.0,
+    landValueBonus: 48,
     requiresRoad: true,
     category: 'civic',
   },
@@ -423,9 +519,48 @@ export const SERVICE_SPECS: Record<ServiceType, ServiceSpec> = {
     requiresRoad: false,
     category: 'civic',
   },
+  lighthouse: {
+    label: '海岸燈塔',
+    cost: 3600,
+    upkeep: 45,
+    coverageRadius: 52,
+    powerOutput: 0,
+    waterOutput: 0,
+    size: 7.4,
+    landValueBonus: 24,
+    requiresRoad: false,
+    requiresNearWater: true,
+    category: 'transit',
+  },
 };
 
+export type DomeEventKind = 'none' | 'concert' | 'baseball' | 'esports' | 'expo';
+export type DomeCrowdPhase = 'idle' | 'arriving' | 'active' | 'dispersing';
+
+export const DOME_EVENT_LABELS: Record<DomeEventKind, string> = {
+  none: '休館整備中',
+  concert: '巨星巡迴演唱會',
+  baseball: '職棒冠軍總決賽',
+  esports: '國際電競總決賽',
+  expo: '未來科技博覽會',
+};
+
+export const DOME_CROWD_PHASE_LABELS: Record<DomeCrowdPhase, string> = {
+  idle: '無活動（夜間或休館中）',
+  arriving: '活動開場・人潮湧入中',
+  active: '活動進行中・人潮聚集',
+  dispersing: '活動結束・散場人潮離開中',
+};
+
+export interface ParkedCarEntry {
+  commuter?: { home: string; work: string; id: string };
+  slotIndex: number;
+  kind: 'sedan' | 'hatchback' | 'suv' | 'taxi';
+  colorIndex: number;
+}
+
 export interface ServiceBuilding {
+  foundationDepth?: number;
   id: string;
   type: ServiceType;
   x: number;
@@ -434,6 +569,15 @@ export interface ServiceBuilding {
   angle: number;
   size: number;
   nearestSegmentId: string | null;
+  domeEvent?: DomeEventKind;
+  domeEventTimer?: number;
+  domeCrowdPhase?: DomeCrowdPhase;
+  domeAttendance?: number;
+  domeDispersalTimer?: number;
+  domeNextEventIndex?: number;
+  domeManualOverride?: boolean;
+  parkedCars?: ParkedCarEntry[];
+  parkingServed?: number;
 }
 
 export interface SegmentCoverage {
@@ -460,6 +604,7 @@ export interface UtilitySummary {
   powerDemand: number;
   waterSupply: number;
   waterDemand: number;
+  waterStorage?: number;
   wasteCapacity: number;
   wasteProduced: number;
   unpoweredCount: number;
@@ -474,6 +619,8 @@ export interface TaxRates {
 
 export interface BudgetSummary {
   taxRates: TaxRates;
+  filledJobs: number;
+  totalJobs: number;
   taxIncomeR: number;
   taxIncomeC: number;
   taxIncomeI: number;

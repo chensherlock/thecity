@@ -432,15 +432,18 @@ export function applyRealCityToWorld(
       }
 
       world.services.recomputeCoverage(world.roads, world.terrain, world.zones);
-      const utilAfterPower = world.services.utilities;
-      if (utilAfterPower.waterSupply < utilAfterPower.waterDemand) {
-        const waterDeficit = utilAfterPower.waterDemand - utilAfterPower.waterSupply;
-        const neededW = Math.min(3, Math.ceil(waterDeficit / SERVICE_SPECS.water_treatment.waterOutput));
-        for (let i = 0; i < neededW; i++) {
-          const offsetPos = { x: basePos.x - (i + 1) * 18, z: basePos.z + 16 };
-          if (tryPlaceWithJitter(world, offsetPos, 'water', BUDGET)) {
-            servicesPlaced += 1;
-          }
+      // A tower stores water but cannot produce it. Try shore sites first,
+      // then use inland wells and account for each new facility's own demand.
+      const anchors = [basePos, ...Array.from(world.zones.lots.values())];
+      const stride = Math.max(1, Math.floor(anchors.length / 64));
+      for (let i = 0; i < anchors.length; i += stride) {
+        const { waterSupply, waterDemand } = world.services.utilities;
+        if (waterSupply >= waterDemand) break;
+        const pos = { x: anchors[i].x - 18, z: anchors[i].z + 16 };
+        if (tryPlaceWithJitter(world, pos, 'water_treatment', BUDGET) ||
+            tryPlaceWithJitter(world, pos, 'water_well', BUDGET)) {
+          servicesPlaced += 1;
+          world.services.recomputeCoverage(world.roads, world.terrain, world.zones);
         }
       }
     }

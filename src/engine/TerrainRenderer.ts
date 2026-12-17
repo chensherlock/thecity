@@ -165,14 +165,12 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float depth = vWorldPos.y - groundH;
     if (depth <= 0.004) discard;
 
-    // 5 high-detail capillary & chop wave octaves for silky shimmering water ripples
+    // 3 crisp capillary & chop wave octaves for silky shimmering water ripples
     float rt = uTime * (0.95 + uWindStrength * 0.5);
     vec2 g = vec2(0.0);
-    g += rippleGrad(vWorldPos.xz, normalize(vec2(0.84, 0.54)), 0.72, 1.85, rt) * 0.075;
-    g += rippleGrad(vWorldPos.xz, normalize(vec2(-0.62, 0.78)), 1.15, 2.25, rt) * 0.055;
-    g += rippleGrad(vWorldPos.xz, normalize(vec2(0.28, -0.96)), 1.85, 2.75, rt) * 0.036;
-    g += rippleGrad(vWorldPos.xz, normalize(vec2(-0.91, -0.41)), 2.9, 3.3, rt) * 0.022;
-    g += rippleGrad(vWorldPos.xz, normalize(vec2(0.55, 0.83)), 4.6, 4.1, rt) * 0.012;
+    g += rippleGrad(vWorldPos.xz, normalize(vec2(0.84, 0.54)), 0.72, 1.85, rt) * 0.08;
+    g += rippleGrad(vWorldPos.xz, normalize(vec2(-0.62, 0.78)), 1.25, 2.35, rt) * 0.055;
+    g += rippleGrad(vWorldPos.xz, normalize(vec2(0.28, -0.96)), 2.15, 2.95, rt) * 0.032;
     g *= (0.7 + uWindStrength * 0.9);
 
     vec3 N = normalize(vNormal + vec3(-g.x, 0.0, -g.y));
@@ -203,17 +201,23 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float specSoft = pow(max(dot(N, H), 0.0), 26.0) * 0.24;
     baseCol += uSunColor * (specTight + specSoft);
 
-    // Organic fBm shoreline surf foam breaking onto beach without grid artifacts
-    float shoreOrganic = (foamFbm(vWorldPos.xz * 0.28 + vec2(uTime * 0.12, -uTime * 0.09)) - 0.5) * 0.42;
-    float surfZone = 1.0 - smoothstep(0.04, 0.88, depth + shoreOrganic);
-    float surfBand = pow(0.5 + 0.5 * sin(depth * 11.5 - uTime * 2.6 + shoreOrganic * 6.0), 2.4);
-    float edgeLip = 1.0 - smoothstep(0.01, 0.16, depth);
-    float shoreFoam = max(edgeLip * 0.84, surfZone * surfBand * 0.62);
+    // Organic fBm shoreline surf foam (skip fBm in deep water for much higher GPU FPS)
+    float shoreFoam = 0.0;
+    if (depth < 1.35) {
+      float shoreOrganic = (foamFbm(vWorldPos.xz * 0.28 + vec2(uTime * 0.12, -uTime * 0.09)) - 0.5) * 0.42;
+      float surfZone = 1.0 - smoothstep(0.04, 0.88, depth + shoreOrganic);
+      float surfBand = pow(0.5 + 0.5 * sin(depth * 11.5 - uTime * 2.6 + shoreOrganic * 6.0), 2.4);
+      float edgeLip = 1.0 - smoothstep(0.01, 0.16, depth);
+      shoreFoam = max(edgeLip * 0.84, surfZone * surfBand * 0.62);
+    }
 
-    // Organic wind-swept open-sea whitecaps (rotated value-noise fBm, zero checkerboard)
-    float chopNoise = foamFbm(vWorldPos.xz * 0.32 + vec2(-uTime * 0.18, uTime * 0.14));
+    // Organic wind-swept open-sea whitecaps (only evaluate fBm near wave crests)
+    float whitecap = 0.0;
     float crestFactor = smoothstep(0.72 - uWindStrength * 0.16, 0.98, vCrest);
-    float whitecap = crestFactor * smoothstep(0.56, 0.82, chopNoise) * (0.14 + uWindStrength * 0.55);
+    if (crestFactor > 0.01) {
+      float chopNoise = foamFbm(vWorldPos.xz * 0.32 + vec2(-uTime * 0.18, uTime * 0.14));
+      whitecap = crestFactor * smoothstep(0.56, 0.82, chopNoise) * (0.14 + uWindStrength * 0.55);
+    }
 
     float totalFoam = clamp(shoreFoam + whitecap, 0.0, 1.0);
     vec3 foamColor = mix(vec3(0.86, 0.95, 1.0), vec3(0.98, 0.99, 1.0), ndl);
@@ -541,69 +545,84 @@ export class TerrainRenderer {
     const biome: TerrainBiome = this.terrain.biome ?? 'temperate';
     const cRiver = new THREE.Color(PALETTE.riverBed);
     const cWetSand = new THREE.Color(
-      biome === 'arid'
-        ? 0xa48050
-        : biome === 'polar'
-          ? 0x6c777e
-          : biome === 'alpine'
-            ? 0x898477
-            : 0x9a8967,
+      biome === 'volcanic'
+        ? 0x2c2a2c
+        : biome === 'arid'
+          ? 0xa48050
+          : biome === 'polar'
+            ? 0x6c777e
+            : biome === 'alpine'
+              ? 0x898477
+              : 0x9a8967,
     );
     const cSand = new THREE.Color(
-      biome === 'tropical'
-        ? 0xe6d6a6
-        : biome === 'arid'
-          ? 0xdcb97a
-          : biome === 'alpine'
-            ? 0xb8b2a2
-            : biome === 'polar'
-              ? 0x95a0a6
-              : PALETTE.sandBank,
+      biome === 'volcanic'
+        ? 0x3f3c3e
+        : biome === 'tropical'
+          ? 0xe6d6a6
+          : biome === 'arid'
+            ? 0xdcb97a
+            : biome === 'alpine'
+              ? 0xb8b2a2
+              : biome === 'polar'
+                ? 0x95a0a6
+                : PALETTE.sandBank,
     );
     const cValley = new THREE.Color(
-      biome === 'tropical'
-        ? 0x4e9f52
-        : biome === 'arid'
-          ? 0xd2a868
-          : biome === 'alpine'
-            ? 0x698856
-            : biome === 'polar'
-              ? 0x889b92
-              : PALETTE.grassValley,
+      biome === 'volcanic'
+        ? 0x525748
+        : biome === 'tropical'
+          ? 0x4e9f52
+          : biome === 'arid'
+            ? 0xd2a868
+            : biome === 'alpine'
+              ? 0x698856
+              : biome === 'polar'
+                ? 0x889b92
+                : PALETTE.grassValley,
     );
     const cMeadow = new THREE.Color(
-      biome === 'tropical'
-        ? 0x3e8d4d
-        : biome === 'arid'
-          ? 0xb39a62
-          : biome === 'alpine'
-            ? 0x56774d
-            : biome === 'polar'
-              ? 0x768b85
-              : PALETTE.grassMeadow,
+      biome === 'volcanic'
+        ? 0x454942
+        : biome === 'tropical'
+          ? 0x3e8d4d
+          : biome === 'arid'
+            ? 0xb39a62
+            : biome === 'alpine'
+              ? 0x56774d
+              : biome === 'polar'
+                ? 0x768b85
+                : PALETTE.grassMeadow,
     );
     const cHill = new THREE.Color(
-      biome === 'tropical'
-        ? 0x337243
-        : biome === 'arid'
-          ? 0xb6764c
-          : biome === 'alpine'
-            ? 0x4c6847
-            : biome === 'polar'
-              ? 0x6e807a
-              : PALETTE.hillGrass,
+      biome === 'volcanic'
+        ? 0x3d3838
+        : biome === 'tropical'
+          ? 0x337243
+          : biome === 'arid'
+            ? 0xb6764c
+            : biome === 'alpine'
+              ? 0x4c6847
+              : biome === 'polar'
+                ? 0x6e807a
+                : PALETTE.hillGrass,
     );
     const cRock = new THREE.Color(
-      biome === 'tropical'
-        ? 0x667067
-        : biome === 'arid'
-          ? 0x8e674c
-          : biome === 'alpine'
-            ? 0x767d84
-            : biome === 'polar'
-              ? 0x5b646e
-              : PALETTE.hillRock,
+      biome === 'volcanic'
+        ? 0x2b272a
+        : biome === 'tropical'
+          ? 0x667067
+          : biome === 'arid'
+            ? 0x8e674c
+            : biome === 'alpine'
+              ? 0x767d84
+              : biome === 'polar'
+                ? 0x5b646e
+                : PALETTE.hillRock,
     );
+    const cLava = new THREE.Color(0xff5a1f);
+    const cOasisGrass = new THREE.Color(0x3f9d47);
+    const cCanyonBand = new THREE.Color(0xa64d32);
     const cSnow = new THREE.Color(0xf4f8fd);
     const tmp = new THREE.Color();
 
@@ -640,11 +659,47 @@ export class TerrainRenderer {
       } else if (biome === 'polar' && vy > 2.2) {
         const tundraSnow = smooth(2.2, 6.5, vy) * (1 - smooth(0.45, 0.78, slope) * 0.5);
         if (tundraSnow > 0) tmp.lerp(cSnow, tundraSnow * 0.78);
+      } else if (biome === 'volcanic' && vy > 11.5) {
+        // Dark basalt near upper cone + glowing orange-red magma inside high caldera rim
+        const ashBlend = smooth(11.5, 16.5, vy);
+        tmp.lerp(cRock, ashBlend * 0.75);
+        const calderaGlow =
+          smooth(13.2, 18.8, vy) * (1 - smooth(0.18, 0.58, slope)) * (0.55 + patch * 0.45);
+        if (calderaGlow > 0.08) {
+          tmp.lerp(cLava, Math.min(0.9, calderaGlow * 1.15));
+        }
+      } else if (this.terrain.preset === 'canyon' && vy > 3.5) {
+        // Horizontal sedimentary terracotta striations along canyon walls
+        const strataWave = Math.sin(vy * 1.45) * 0.5 + 0.5;
+        const wallMask = smooth(0.2, 0.55, slope) * smooth(3.5, 6.5, vy);
+        if (wallMask > 0) {
+          tmp.lerp(cCanyonBand, wallMask * (0.35 + strataWave * 0.5));
+        }
       }
 
-      const sandMask = 1 - smooth(liveWater + 0.18, liveWater + 1.05, vy);
+      // Broad golden sandy beaches along gentle coastal shores (steep cliffs stay rocky)
+      const beachNoise = Math.sin(vx * 0.045 + vz * 0.032) * 0.38 + Math.cos(vx * 0.025 - vz * 0.05) * 0.22;
+      const beachTop =
+        biome === 'tropical'
+          ? liveWater + 1.95 + beachNoise
+          : biome === 'volcanic'
+            ? liveWater + 1.35 + beachNoise * 0.7
+            : liveWater + 1.5 + beachNoise * 0.85;
+      const gentleShore = 1 - smooth(0.24, 0.44, slope);
+      const baseBankMask = 1 - smooth(liveWater + 0.16, liveWater + 1.05, vy);
+      const beachMask = (1 - smooth(liveWater + 0.1, beachTop, vy)) * gentleShore;
+      const sandMask = Math.max(baseBankMask, beachMask);
       if (sandMask > 0) {
         tmp.lerp(cSand, sandMask);
+      }
+
+      // Lush emerald grass halo around desert oasis shorelines
+      if (this.terrain.oasisCenter && vy > liveWater + 0.06) {
+        const oasisF = this.terrain.getOasisFactor(vx, vz);
+        if (oasisF > 0.01) {
+          const bankGreen = smooth(liveWater + 0.06, liveWater + 0.55, vy);
+          tmp.lerp(cOasisGrass, oasisF * bankGreen * 0.9);
+        }
       }
 
       // Darken intertidal sand freshly washed or exposed by ocean tides
@@ -756,7 +811,7 @@ export class TerrainRenderer {
     mesh: THREE.Mesh;
     mat: THREE.ShaderMaterial;
   } {
-    const waterSegs = Math.max(72, Math.round(this.terrain.size * 0.34));
+    const waterSegs = Math.min(96, Math.max(56, Math.round(this.terrain.size * 0.22)));
     const geo = new THREE.PlaneGeometry(
       this.terrain.size - 0.6,
       this.terrain.size - 0.6,
@@ -1034,25 +1089,98 @@ export class TerrainRenderer {
     const areaFactor = (this.terrain.size / 320) ** 2;
     const attempts = Math.round(1800 * areaFactor);
     const maxRocks = Math.round(
-      (biome === 'arid' || biome === 'alpine' ? 165 : biome === 'polar' ? 140 : 130) * areaFactor,
+      (biome === 'arid' || biome === 'alpine' || biome === 'volcanic'
+        ? 175
+        : biome === 'polar'
+          ? 140
+          : 130) * areaFactor,
     );
     const maxPines = Math.round(
-      (biome === 'arid' ? 0 : biome === 'polar' ? 65 : biome === 'alpine' ? 480 : biome === 'tropical' ? 90 : 420) *
-        areaFactor,
+      (biome === 'arid'
+        ? 0
+        : biome === 'volcanic'
+          ? 95
+          : biome === 'polar'
+            ? 65
+            : biome === 'alpine'
+              ? 480
+              : biome === 'tropical'
+                ? 90
+                : 420) * areaFactor,
     );
     const maxRounds = Math.round(
-      (biome === 'arid' ? 24 : biome === 'polar' ? 0 : biome === 'tropical' ? 420 : 280) * areaFactor,
+      (biome === 'arid'
+        ? this.terrain.oasisCenter
+          ? 76
+          : 24
+        : biome === 'volcanic'
+          ? 60
+          : biome === 'polar'
+            ? 0
+            : biome === 'tropical'
+              ? 420
+              : 280) * areaFactor,
     );
     const maxFlowers = Math.round(
-      (biome === 'arid' || biome === 'polar' ? 0 : biome === 'tropical' ? 280 : 220) * areaFactor,
+      (biome === 'polar' || biome === 'volcanic'
+        ? 0
+        : biome === 'arid'
+          ? this.terrain.oasisCenter
+            ? 48
+            : 0
+          : biome === 'tropical'
+            ? 280
+            : 220) * areaFactor,
     );
     const openCenterRadius = Math.min(42, this.terrain.halfSize * 0.26);
     const flowerPalette = [0xfef08a, 0xf9a8d4, 0xfb923c, 0xfaf5ff];
     const scrubLeaves = [0x8b9454, 0x9ea15f, 0x7b884c];
     const desertRocks = [0xb98258, 0xa87148, 0xc9966b];
     const alpineRocks = [0x7e858c, 0x6b727a, 0x90979e];
+    const volcanicRocks = [0x332f33, 0x433d42, 0x262326];
     const rockPalette =
-      biome === 'arid' ? desertRocks : biome === 'alpine' || biome === 'polar' ? alpineRocks : PALETTE.rock;
+      biome === 'volcanic'
+        ? volcanicRocks
+        : biome === 'arid'
+          ? desertRocks
+          : biome === 'alpine' || biome === 'polar'
+            ? alpineRocks
+            : PALETTE.rock;
+
+    // Dedicated lush oasis grove (emerald trees + wildflowers) ringing desert oases
+    if (this.terrain.preset === 'desert' && this.terrain.oasisCenter) {
+      const oasis = this.terrain.oasisCenter;
+      const oasisLeaves = [0x2e8b47, 0x3da352, 0x4db85c, 0x22763b];
+      for (let i = 0; i < 160; i++) {
+        const ang = rand() * Math.PI * 2;
+        const r = oasis.radius * (0.85 + rand() * 1.1);
+        const ox = oasis.x + Math.cos(ang) * r;
+        const oz = oasis.z + Math.sin(ang) * r;
+        if (Math.abs(ox) > half || Math.abs(oz) > half) continue;
+        const oy = this.terrain.getHeightAt(ox, oz);
+        if (oy < this.terrain.waterLevel + 0.25) continue;
+        if (this.terrain.getSlopeAt(ox, oz) > 0.45) continue;
+        if (roundSpots.length < maxRounds) {
+          roundSpots.push({
+            x: ox,
+            y: oy - 0.08,
+            z: oz,
+            scale: 0.85 + rand() * 0.55,
+            rotY: rand() * Math.PI * 2,
+            colorHex: oasisLeaves[Math.floor(rand() * oasisLeaves.length)],
+          });
+        } else if (flowerSpots.length < maxFlowers) {
+          flowerSpots.push({
+            x: ox,
+            y: oy - 0.02,
+            z: oz,
+            scale: 0.85 + rand() * 0.55,
+            rotY: rand() * Math.PI * 2,
+            colorHex: flowerPalette[Math.floor(rand() * flowerPalette.length)],
+          });
+        }
+      }
+    }
 
     for (let i = 0; i < attempts; i++) {
       const x = (rand() * 2 - 1) * half;
@@ -1084,6 +1212,7 @@ export class TerrainRenderer {
       }
 
       if (biome === 'arid' && rand() < 0.72) continue;
+      if (biome === 'volcanic' && (y > 9.5 || rand() < 0.55)) continue;
 
       // Biome-specific pine vs broadleaf mix
       const isPine =
@@ -1153,14 +1282,14 @@ export class TerrainRenderer {
 
     // 1) Pine trees (flared trunk + 3 layered staggered needle tiers)
     if (pineSpots.length > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(0.16, 0.34, 1.45, 16);
+      const trunkGeo = new THREE.CylinderGeometry(0.16, 0.34, 1.45, 7);
       trunkGeo.translate(0, 0.72, 0);
-      const lowerConeGeo = new THREE.ConeGeometry(1.42, 2.3, 20);
+      const lowerConeGeo = new THREE.ConeGeometry(1.42, 2.3, 9);
       lowerConeGeo.translate(0, 2.0, 0);
-      const midConeGeo = new THREE.ConeGeometry(1.12, 2.05, 20);
+      const midConeGeo = new THREE.ConeGeometry(1.12, 2.05, 9);
       midConeGeo.rotateY(0.45);
       midConeGeo.translate(0, 3.1, 0);
-      const upperConeGeo = new THREE.ConeGeometry(0.76, 1.75, 20);
+      const upperConeGeo = new THREE.ConeGeometry(0.76, 1.75, 9);
       upperConeGeo.rotateY(0.9);
       upperConeGeo.translate(0, 4.15, 0);
 
@@ -1169,12 +1298,12 @@ export class TerrainRenderer {
       const mids = new THREE.InstancedMesh(midConeGeo, foliageMat, pineSpots.length);
       const uppers = new THREE.InstancedMesh(upperConeGeo, foliageMat, pineSpots.length);
 
-      trunks.castShadow = true;
+      trunks.castShadow = false;
       lowers.castShadow = true;
       lowers.receiveShadow = true;
-      mids.castShadow = true;
+      mids.castShadow = false;
       mids.receiveShadow = true;
-      uppers.castShadow = true;
+      uppers.castShadow = false;
 
       const pineRecords: PropGroupRecord['spots'] = [];
       pineSpots.forEach((s, idx) => {
@@ -1212,20 +1341,20 @@ export class TerrainRenderer {
 
     // 2) Broadleaf stylized trees (tapered trunk + 3-cluster smooth canopy)
     if (roundSpots.length > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(0.15, 0.3, 1.7, 16);
+      const trunkGeo = new THREE.CylinderGeometry(0.15, 0.3, 1.7, 7);
       trunkGeo.translate(0, 0.85, 0);
-      const cMain = new THREE.SphereGeometry(1.18, 16, 12);
+      const cMain = new THREE.SphereGeometry(1.18, 8, 6);
       cMain.scale(1.0, 0.9, 1.0);
       cMain.translate(0, 2.65, 0);
-      const cLeft = new THREE.SphereGeometry(0.84, 14, 10);
+      const cLeft = new THREE.SphereGeometry(0.84, 7, 5);
       cLeft.translate(-0.62, 2.3, 0.38);
-      const cRight = new THREE.SphereGeometry(0.82, 14, 10);
+      const cRight = new THREE.SphereGeometry(0.82, 7, 5);
       cRight.translate(0.58, 2.36, -0.34);
       const crownGeo = mergeGeometriesSimple([cMain, cLeft, cRight]);
 
       const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, roundSpots.length);
       const crowns = new THREE.InstancedMesh(crownGeo, foliageMat, roundSpots.length);
-      trunks.castShadow = true;
+      trunks.castShadow = false;
       crowns.castShadow = true;
       crowns.receiveShadow = true;
 
@@ -1259,9 +1388,9 @@ export class TerrainRenderer {
 
     // 3) Smooth twin-rock clusters
     if (rockSpots.length > 0) {
-      const rMain = new THREE.IcosahedronGeometry(0.92, 2);
+      const rMain = new THREE.IcosahedronGeometry(0.92, 1);
       rMain.scale(1.22, 0.72, 1.0);
-      const rSub = new THREE.IcosahedronGeometry(0.54, 2);
+      const rSub = new THREE.IcosahedronGeometry(0.54, 1);
       rSub.scale(1.1, 0.8, 0.95);
       rSub.translate(0.68, -0.14, 0.42);
       const rockGeo = mergeGeometriesSimple([rMain, rSub]);
@@ -1275,7 +1404,7 @@ export class TerrainRenderer {
       applySnowShader(rockMat, { isInstanced: true, liftMeters: 0.06 });
       this.rockMat = rockMat;
       const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockSpots.length);
-      rocks.castShadow = true;
+      rocks.castShadow = false;
       rocks.receiveShadow = true;
 
       const rockRecords: PropGroupRecord['spots'] = [];
@@ -1307,11 +1436,11 @@ export class TerrainRenderer {
 
     // 4) Meadow wildflower & grass tuft clusters
     if (flowerSpots.length > 0) {
-      const f1 = new THREE.SphereGeometry(0.22, 10, 8);
+      const f1 = new THREE.SphereGeometry(0.22, 6, 5);
       f1.translate(-0.24, 0.24, 0.14);
-      const f2 = new THREE.SphereGeometry(0.18, 10, 8);
+      const f2 = new THREE.SphereGeometry(0.18, 6, 5);
       f2.translate(0.22, 0.2, -0.16);
-      const f3 = new THREE.SphereGeometry(0.16, 10, 8);
+      const f3 = new THREE.SphereGeometry(0.16, 6, 5);
       f3.translate(0.05, 0.28, 0.24);
       const flowerGeo = mergeGeometriesSimple([f1, f2, f3]);
       const flowers = new THREE.InstancedMesh(flowerGeo, foliageMat, flowerSpots.length);

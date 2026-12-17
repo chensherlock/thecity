@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { externalModels } from '../assets/ExternalModelLibrary';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
 import type { PedestrianSystem } from '../sim/traffic/PedestrianSystem';
 
@@ -39,7 +40,7 @@ function lerpAngle(a: number, b: number, t: number): number {
 export class PedestrianRenderer {
   public readonly group = new THREE.Group();
 
-  private readonly capacity = 200;
+  private readonly capacity = 900;
   private readonly headGeo: THREE.BufferGeometry;
   private readonly hairGeo: THREE.BufferGeometry;
   private readonly torsoGeo: THREE.BufferGeometry;
@@ -67,51 +68,53 @@ export class PedestrianRenderer {
   private readonly dummy = new THREE.Object3D();
   private readonly limbDummy = new THREE.Object3D();
   private readonly tmpColor = new THREE.Color();
+  private readonly externalCharMeshes = new Map<string, THREE.Group>();
+  private readonly maxExternalChars = 160;
 
   constructor() {
     // 1) Head + slender neck relative to ground root (total height ~1.58m)
-    const neck = new THREE.CylinderGeometry(0.055, 0.068, 0.14, 10);
+    const neck = new THREE.CylinderGeometry(0.055, 0.068, 0.14, 7);
     neck.translate(0, 1.30, 0);
-    const cranium = new THREE.SphereGeometry(0.125, 16, 12);
+    const cranium = new THREE.SphereGeometry(0.125, 10, 8);
     cranium.scale(0.92, 1.06, 0.98);
     cranium.translate(0, 1.44, 0);
     this.headGeo = mergeGeometriesSimple([neck, cranium]);
 
     // 2) Sculpted hair cap / crown
-    const hairTop = new THREE.SphereGeometry(0.132, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.62);
+    const hairTop = new THREE.SphereGeometry(0.132, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.62);
     hairTop.scale(0.95, 1.04, 1.03);
     hairTop.translate(0, 1.45, -0.015);
-    const hairBack = new RoundedBoxGeometry(0.19, 0.12, 0.09, 2, 0.03);
+    const hairBack = new RoundedBoxGeometry(0.19, 0.12, 0.09, 1, 0.03);
     hairBack.translate(0, 1.39, -0.085);
     this.hairGeo = mergeGeometriesSimple([hairTop, hairBack]);
 
     // 3) Tapered jacket / shirt torso (spans 0.77..1.27) + collar trim
-    const chest = new RoundedBoxGeometry(0.36, 0.50, 0.21, 3, 0.065);
+    const chest = new RoundedBoxGeometry(0.36, 0.50, 0.21, 1, 0.065);
     chest.translate(0, 1.02, 0);
-    const collar = new THREE.CylinderGeometry(0.095, 0.115, 0.06, 12);
+    const collar = new THREE.CylinderGeometry(0.095, 0.115, 0.06, 8);
     collar.translate(0, 1.275, 0);
     this.torsoGeo = mergeGeometriesSimple([chest, collar]);
 
     // 4) Waist & pelvis hip bridge (spans 0.65..0.83, overlapping torso hem and enclosing hip sockets)
-    this.pelvisGeo = new RoundedBoxGeometry(0.33, 0.18, 0.20, 2, 0.055);
+    this.pelvisGeo = new RoundedBoxGeometry(0.33, 0.18, 0.20, 1, 0.055);
     this.pelvisGeo.translate(0, 0.74, 0);
 
     // 5) Articulated arm pivoted at shoulder origin (0, 0, 0); top cap extends above pivot into torso
-    const sleeve = new THREE.CapsuleGeometry(0.052, 0.31, 5, 10);
+    const sleeve = new THREE.CapsuleGeometry(0.052, 0.31, 3, 6);
     sleeve.translate(0, -0.165, 0);
-    const hand = new THREE.SphereGeometry(0.046, 10, 8);
+    const hand = new THREE.SphereGeometry(0.046, 6, 5);
     hand.translate(0, -0.385, 0.015);
     this.armGeo = mergeGeometriesSimple([sleeve, hand]);
 
     // 6) Articulated leg + sneaker pivoted at hip origin (0, 0, 0); top cap extends +0.038m inside pelvis
-    const legCol = new THREE.CapsuleGeometry(0.068, 0.58, 5, 10);
+    const legCol = new THREE.CapsuleGeometry(0.068, 0.58, 3, 6);
     legCol.translate(0, -0.32, 0);
-    const shoe = new RoundedBoxGeometry(0.125, 0.095, 0.22, 2, 0.03);
+    const shoe = new RoundedBoxGeometry(0.125, 0.095, 0.22, 1, 0.03);
     shoe.translate(0, -0.692, 0.045);
     this.legGeo = mergeGeometriesSimple([legCol, shoe]);
 
     // 7) Optional compact commuter backpack
-    this.packGeo = new RoundedBoxGeometry(0.24, 0.34, 0.13, 2, 0.045);
+    this.packGeo = new RoundedBoxGeometry(0.24, 0.34, 0.13, 1, 0.045);
     this.packGeo.translate(0, 1.02, -0.15);
 
     this.skinMat = new THREE.MeshStandardMaterial({
@@ -167,7 +170,7 @@ export class PedestrianRenderer {
     const inst = new THREE.InstancedMesh(geo, mat, this.capacity);
     inst.count = 0;
     inst.frustumCulled = false;
-    inst.castShadow = true;
+    inst.castShadow = false;
     inst.receiveShadow = false;
     const white = new THREE.Color(0xffffff);
     for (let i = 0; i < this.capacity; i++) {
@@ -186,6 +189,9 @@ export class PedestrianRenderer {
 
     dummy.rotation.order = 'YXZ';
     limb.rotation.order = 'YXZ';
+    const hasChars = externalModels.hasCharacterModels();
+    const activeExternalIds = new Set<string>();
+    let externalCount = 0;
 
     for (const p of pedestrians.pedestrians.values()) {
       if (count >= this.capacity) break;
@@ -199,6 +205,27 @@ export class PedestrianRenderer {
       const bob = Math.abs(stride) * 0.035 * heightScale;
       const torsoPitch = 0.04;
       const torsoYaw = angle + stride * 0.05;
+
+      // Use downloaded Kenney CC0 mini-character 3D models for up to 160 active pedestrians
+      if (hasChars && externalCount < this.maxExternalChars) {
+        let charGroup = this.externalCharMeshes.get(p.id);
+        if (!charGroup) {
+          const cloned = externalModels.cloneCharacterModel(p.shirtColorIndex + p.skinColorIndex * 2);
+          if (cloned) {
+            this.group.add(cloned);
+            this.externalCharMeshes.set(p.id, cloned);
+            charGroup = cloned;
+          }
+        }
+        if (charGroup) {
+          charGroup.position.set(x, y + bob, z);
+          charGroup.rotation.set(torsoPitch, torsoYaw, stride * 0.06, 'YXZ');
+          charGroup.scale.setScalar(heightScale);
+          activeExternalIds.add(p.id);
+          externalCount += 1;
+          continue;
+        }
+      }
 
       // Exact rotated basis of torso (YXZ order: rotY = torsoYaw, rotX = torsoPitch)
       const sinT = Math.sin(torsoYaw);
@@ -304,6 +331,13 @@ export class PedestrianRenderer {
       count += 1;
     }
 
+    for (const [id, charGroup] of this.externalCharMeshes) {
+      if (!activeExternalIds.has(id)) {
+        this.group.remove(charGroup);
+        this.externalCharMeshes.delete(id);
+      }
+    }
+
     this.headMesh.count = count;
     this.hairMesh.count = count;
     this.torsoMesh.count = count;
@@ -357,6 +391,10 @@ export class PedestrianRenderer {
     this.pelvisMesh.dispose();
     this.leftArmMesh.dispose();
     this.rightArmMesh.dispose();
+    for (const charGroup of this.externalCharMeshes.values()) {
+      this.group.remove(charGroup);
+    }
+    this.externalCharMeshes.clear();
     this.leftLegMesh.dispose();
     this.rightLegMesh.dispose();
     this.packMesh.dispose();

@@ -1,3 +1,4 @@
+import type { SimSpeed } from './SimClock';
 import type { SerializedWorldV1 } from './WorldState';
 
 export type SaveSlotId = 'autosave' | 'slot_1' | 'slot_2' | 'slot_3';
@@ -10,6 +11,7 @@ export interface SaveSlotMeta {
   population: number;
   treasury: number;
   day: number;
+  speed?: SimSpeed;
 }
 
 export interface StoredSaveEntry {
@@ -29,7 +31,11 @@ const STORE_NAME = 'slots';
 const LS_PREFIX = 'thecity_save_';
 
 function hasIndexedDB(): boolean {
-  return typeof indexedDB !== 'undefined';
+  try {
+    return typeof indexedDB !== 'undefined';
+  } catch {
+    return false;
+  }
 }
 
 function openDB(): Promise<IDBDatabase> {
@@ -46,11 +52,31 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
+async function runTransaction<T>(
+  mode: 'readonly' | 'readwrite',
+  request: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  const db = await openDB();
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, mode);
+      tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('存檔交易中止'));
+      const req = request(tx.objectStore(STORE_NAME));
+      // A request can succeed before the transaction aborts, e.g. on quota exhaustion.
+      tx.oncomplete = () => resolve(req.result);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 function lsGet(slotId: SaveSlotId): StoredSaveEntry | null {
   try {
     const raw = localStorage.getItem(`${LS_PREFIX}${slotId}`);
     if (!raw) return null;
-    return JSON.parse(raw) as StoredSaveEntry;
+    const entry = JSON.parse(raw) as StoredSaveEntry;
+    return entry?.meta?.id === slotId && entry.data?.version === 1 &&
+      typeof entry.meta.savedAt === 'string' ? entry : null;
   } catch {
     return null;
   }
@@ -64,6 +90,11 @@ function lsDelete(slotId: SaveSlotId): void {
   localStorage.removeItem(`${LS_PREFIX}${slotId}`);
 }
 
+// pagehide cannot wait for an IndexedDB transaction. loadFromSlot compares both timestamps.
+export function saveBeforeExit(entry: StoredSaveEntry): void {
+  lsSet('autosave', entry);
+}
+
 export async function saveToSlot(
   slotId: SaveSlotId,
   data: SerializedWorldV1,
@@ -75,14 +106,7 @@ export async function saveToSlot(
     return;
   }
   try {
-    const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(entry);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    await runTransaction('readwrite', (store) => store.put(entry));
   } catch {
     lsSet(slotId, entry);
   }
@@ -93,15 +117,10 @@ export async function loadFromSlot(slotId: SaveSlotId): Promise<StoredSaveEntry 
     return lsGet(slotId);
   }
   try {
-    const db = await openDB();
-    const entry = await new Promise<StoredSaveEntry | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(slotId);
-      req.onsuccess = () => resolve(req.result as StoredSaveEntry | undefined);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    return entry ?? lsGet(slotId);
+    const entry = await runTransaction<StoredSaveEntry | undefined>('readonly', (store) => store.get(slotId));
+    const fallback = lsGet(slotId);
+    if (!entry || (fallback && Date.parse(fallback.meta.savedAt) > Date.parse(entry.meta.savedAt))) return fallback;
+    return entry;
   } catch {
     return lsGet(slotId);
   }
@@ -126,22 +145,14 @@ export async function listSaveSlots(): Promise<Record<SaveSlotId, SaveSlotMeta |
 export async function deleteSaveSlot(slotId: SaveSlotId): Promise<void> {
   lsDelete(slotId);
   if (!hasIndexedDB()) return;
-  try {
-    const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(slotId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-  } catch {
-    // Ignore fallback cleanup error
-  }
+  await runTransaction('readwrite', (store) => store.delete(slotId));
 }
 
 export function parseImportedWorldJson(rawText: string): SerializedWorldV1 {
-  const parsed = JSON.parse(rawText) as Partial<SerializedWorldV1>;
+  return validateWorldSave(JSON.parse(rawText));
+}
+
+export function validateWorldSave(parsed: Partial<SerializedWorldV1>): SerializedWorldV1 {
   if (
     !parsed ||
     parsed.version !== 1 ||

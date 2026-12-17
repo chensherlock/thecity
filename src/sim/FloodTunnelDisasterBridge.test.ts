@@ -208,6 +208,75 @@ describe('Flooding, mountain tunnels, high-tide closures, disasters, desalinatio
     }
   });
 
+  it('dispatches both police car for traffic control and ambulance to transport injured to hospital on car accidents', () => {
+    const world = new WorldState();
+    world.configureNewCity({
+      cityName: '車禍聯防城',
+      terrainType: 'plains',
+      mapSize: 320,
+      startingTreasury: 400000,
+      seed: 7,
+    });
+
+    expect(world.buildRoad({ x: -75, z: 0 }, { x: 0, z: 0 }, { x: 75, z: 0 }, 'road_2lane').ok).toBe(true);
+    expect(world.placeService({ x: -55, z: 14 }, 'hospital').ok).toBe(true);
+    expect(world.placeService({ x: 45, z: 11 }, 'police').ok).toBe(true);
+
+    world.triggerIncident('accident');
+    const inc = Array.from(world.emergency.incidents.values())[0];
+    expect(inc).toBeDefined();
+    expect(inc.policeVehicleId).toBeTruthy();
+    expect(inc.ambulanceVehicleId).toBeTruthy();
+    expect(world.emergency.findIncidentNear({ x: inc.x, z: inc.z })?.id).toBe(inc.id);
+
+    world.setSpeed(4);
+    let sawPoliceDirecting = false;
+    let sawStretcherLoading = false;
+    let sawPatientLoaded = false;
+    let sawAmbulanceTransportingToHospital = false;
+    const seenSounds = new Set<string>();
+
+    for (let i = 0; i < 260; i++) {
+      world.step(0.1);
+      for (const sfx of world.emergency.drainEmergencySounds()) {
+        seenSounds.add(sfx);
+      }
+      const liveInc = inc ? world.emergency.incidents.get(inc.id) : undefined;
+      if (liveInc) {
+        if (liveInc.policeOnScene && world.emergency.getPoliceDirectedSegmentIds().size > 0) {
+          sawPoliceDirecting = true;
+        }
+        if (
+          liveInc.ambulancePhase === 'loading' &&
+          (liveInc.ambulanceLoadingProgress ?? 0) > 0.2
+        ) {
+          sawStretcherLoading = true;
+        }
+        if (liveInc.patientLoaded) {
+          sawPatientLoaded = true;
+        }
+        if (liveInc.ambulancePhase === 'transporting' && liveInc.ambulanceVehicleId) {
+          const amb = world.traffic.vehicles.get(liveInc.ambulanceVehicleId);
+          if (amb && amb.emergencyRole === 'transport_hospital' && amb.passengers === 1) {
+            sawAmbulanceTransportingToHospital = true;
+          }
+        }
+      }
+      if (world.emergency.resolvedCount >= 1) break;
+    }
+
+    expect(sawPoliceDirecting).toBe(true);
+    expect(sawStretcherLoading).toBe(true);
+    expect(sawPatientLoaded).toBe(true);
+    expect(sawAmbulanceTransportingToHospital).toBe(true);
+    expect(seenSounds.has('car_crash')).toBe(true);
+    expect(seenSounds.has('police_whistle')).toBe(true);
+    expect(seenSounds.has('stretcher_load')).toBe(true);
+    expect(seenSounds.has('hospital_arrival')).toBe(true);
+    expect(world.emergency.resolvedCount).toBe(1);
+    expect(world.emergency.incidents.size).toBe(0);
+  });
+
   it('supports desalination plant near water and off-road water wells', () => {
     const world = new WorldState();
     world.configureNewCity({

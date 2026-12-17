@@ -290,7 +290,7 @@ describe('Ferry pier passenger boats, air traffic, water treatment & SimCity bui
       ).ok,
     ).toBe(true);
 
-    const apRes = world.placeService({ x: center.x, z: center.z }, 'airport');
+    const apRes = world.placeService({ x: center.x, z: center.z + 7 }, 'airport');
     expect(apRes.ok).toBe(true);
     const hpRes = world.placeService({ x: center.x - 28, z: center.z - 32 }, 'helipad');
     expect(hpRes.ok).toBe(true);
@@ -327,7 +327,7 @@ describe('Ferry pier passenger boats, air traffic, water treatment & SimCity bui
     const schRes = world.placeService({ x: -24, z: -20 }, 'school');
     const uniRes = world.placeService({ x: 24, z: -20 }, 'university');
     const hospRes = world.placeService({ x: -20, z: 12 }, 'hospital');
-    const stadRes = world.placeService({ x: 24, z: 14 }, 'stadium');
+    const stadRes = world.placeService({ x: 24, z: 16 }, 'stadium');
     const hallRes = world.placeService({ x: 0, z: -20 }, 'city_hall');
 
     expect(schRes.ok).toBe(true);

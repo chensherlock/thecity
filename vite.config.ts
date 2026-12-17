@@ -4,6 +4,14 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  server: {
+    port: 8888,
+    strictPort: true,
+  },
+  preview: {
+    port: 8888,
+    strictPort: true,
+  },
   build: {
     rollupOptions: {
       output: {

@@ -6,8 +6,10 @@ import {
   BookOpen,
   Building,
   Building2,
+  TrainFront,
   Bus,
   CableCar,
+  CloudRain,
   Droplet,
   Droplets,
   Equal,
@@ -23,7 +25,6 @@ import {
   Minus,
   MousePointer2,
   Mountain,
-  MountainSnow,
   Navigation,
   Paintbrush,
   Plane,
@@ -44,7 +45,7 @@ import {
 } from 'lucide-react';
 import type { TerraformBrushSize } from '../sim/TerrainData';
 import type { ActiveTool } from '../sim/WorldState';
-import { ROAD_SPECS } from '../sim/road/RoadTypes';
+import { BRIDGE_STYLES, BRIDGE_STYLE_LABELS, BRIDGE_STYLE_SPECS, ROAD_SPECS } from '../sim/road/RoadTypes';
 import { SERVICE_SPECS, type OverlayMode } from '../sim/services/ServiceTypes';
 import type { ZoneBrushSize } from '../sim/zoning/ZoneTypes';
 import { useHudStore } from './store';
@@ -58,13 +59,22 @@ const ROAD_TRANSIT_TOOLS: Array<{
 }> = [
   { id: 'road_2lane', label: '雙線道路', sub: `$${ROAD_SPECS.road_2lane.costPerMeter}/m`, icon: Route, accent: 'bg-slate-200 text-stone-950' },
   { id: 'road_4lane', label: '四線大道', sub: `$${ROAD_SPECS.road_4lane.costPerMeter}/m`, icon: Waypoints, accent: 'bg-slate-200 text-stone-950' },
-  { id: 'road_tunnel', label: '地下隧道', sub: `$${ROAD_SPECS.road_tunnel.costPerMeter}/m`, icon: MountainSnow, accent: 'bg-cyan-300 text-stone-950' },
-  { id: 'road_mountain_tunnel', label: '穿山隧道', sub: `$${ROAD_SPECS.road_mountain_tunnel.costPerMeter}/m`, icon: Mountain, accent: 'bg-teal-300 text-stone-950' },
+  { id: 'road_ramp', label: '立體匝道', sub: `$${ROAD_SPECS.road_ramp.costPerMeter}/m`, icon: Spline, accent: 'bg-amber-200 text-stone-950' },
+  { id: 'road_elevated', label: '高架橋', sub: `$${ROAD_SPECS.road_elevated.costPerMeter}/m`, icon: Layers, accent: 'bg-cyan-200 text-stone-950' },
+  { id: 'road_smooth', label: '自動修路', sub: '點擊修順', icon: Sparkles, accent: 'bg-emerald-300 text-stone-950' },
+  { id: 'metro_track', label: '捷運軌道', sub: `$${ROAD_SPECS.metro_track.costPerMeter}/m`, icon: TrainFront, accent: 'bg-violet-300 text-stone-950' },
+  { id: 'service_metro_station', label: '捷運站', sub: `$${SERVICE_SPECS.metro_station.cost}`, icon: TrainFront, accent: 'bg-violet-300 text-stone-950' },
   { id: 'service_bus_stop', label: '公車站', sub: `$${SERVICE_SPECS.bus_stop.cost}`, icon: Bus, accent: 'bg-amber-300 text-stone-950' },
+  { id: 'service_parking_lot', label: '平面停車場', sub: `$${(SERVICE_SPECS.parking_lot.cost / 1000).toFixed(1)}k`, icon: Layers, accent: 'bg-sky-300 text-stone-950' },
+  { id: 'service_parking_garage', label: '立體停車場', sub: `$${(SERVICE_SPECS.parking_garage.cost / 1000).toFixed(1)}k`, icon: Building2, accent: 'bg-indigo-300 text-stone-950' },
   { id: 'service_ferry_pier', label: '渡輪碼頭', sub: `$${(SERVICE_SPECS.ferry_pier.cost / 1000).toFixed(1)}k`, icon: Anchor, accent: 'bg-teal-300 text-stone-950' },
+  { id: 'service_lighthouse', label: '海岸燈塔', sub: `$${(SERVICE_SPECS.lighthouse.cost / 1000).toFixed(1)}k`, icon: Sun, accent: 'bg-amber-300 text-stone-950' },
   { id: 'service_cable_car_station', label: '纜車站', sub: `$${(SERVICE_SPECS.cable_car_station.cost / 1000).toFixed(1)}k`, icon: CableCar, accent: 'bg-rose-300 text-stone-950' },
   { id: 'service_helipad', label: '直升機坪', sub: `$${(SERVICE_SPECS.helipad.cost / 1000).toFixed(1)}k`, icon: Navigation, accent: 'bg-indigo-300 text-stone-950' },
-  { id: 'service_airport', label: '城市機場', sub: `$${(SERVICE_SPECS.airport.cost / 1000).toFixed(0)}k`, icon: Plane, accent: 'bg-sky-400 text-stone-950' },
+  { id: 'service_airport_runway', label: '機場跑道', sub: `$${(SERVICE_SPECS.airport_runway.cost / 1000).toFixed(0)}k`, icon: Route, accent: 'bg-slate-300 text-stone-950' },
+  { id: 'service_airport_terminal', label: '機場航廈', sub: `$${(SERVICE_SPECS.airport_terminal.cost / 1000).toFixed(1)}k`, icon: Building2, accent: 'bg-sky-300 text-stone-950' },
+  { id: 'service_airport_tower', label: '機場塔台', sub: `$${(SERVICE_SPECS.airport_tower.cost / 1000).toFixed(1)}k`, icon: Landmark, accent: 'bg-amber-300 text-stone-950' },
+  { id: 'service_airport', label: '綜合機場', sub: `$${(SERVICE_SPECS.airport.cost / 1000).toFixed(0)}k`, icon: Plane, accent: 'bg-sky-400 text-stone-950' },
 ];
 
 const ZONE_TOOLS: Array<{
@@ -93,6 +103,7 @@ const UTILITY_POWER_TOOLS: Array<{
   { id: 'service_water_treatment', specKey: 'water_treatment', icon: Droplet, accent: 'bg-cyan-400 text-stone-950' },
   { id: 'service_desalination_plant', specKey: 'desalination_plant', icon: Waves, accent: 'bg-teal-300 text-stone-950' },
   { id: 'service_water_well', specKey: 'water_well', icon: Droplets, accent: 'bg-emerald-300 text-stone-950' },
+  { id: 'service_moisture_collector', specKey: 'moisture_collector', icon: CloudRain, accent: 'bg-sky-300 text-stone-950' },
   { id: 'service_incinerator', specKey: 'incinerator', icon: Trash2, accent: 'bg-rose-300 text-stone-950' },
 ];
 
@@ -109,6 +120,7 @@ const CIVIC_TOOLS: Array<{
   { id: 'service_school', specKey: 'school', icon: BookOpen, accent: 'bg-amber-300 text-stone-950' },
   { id: 'service_university', specKey: 'university', icon: GraduationCap, accent: 'bg-sky-300 text-stone-950' },
   { id: 'service_stadium', specKey: 'stadium', icon: Trophy, accent: 'bg-lime-300 text-stone-950' },
+  { id: 'service_dome', specKey: 'dome', icon: Sparkles, accent: 'bg-fuchsia-300 text-stone-950' },
   { id: 'service_city_hall', specKey: 'city_hall', icon: Building, accent: 'bg-yellow-300 text-stone-950' },
   { id: 'service_skyscraper', specKey: 'skyscraper', icon: Building2, accent: 'bg-sky-300 text-stone-950' },
   { id: 'service_skyscraper_twin', specKey: 'skyscraper_twin', icon: Landmark, accent: 'bg-violet-300 text-stone-950' },
@@ -149,6 +161,7 @@ export function ToolDock() {
   const activeTool = useHudStore((s) => s.activeTool);
   const roadDrawMode = useHudStore((s) => s.roadDrawMode);
   const bridgeHeightOffset = useHudStore((s) => s.bridgeHeightOffset);
+  const bridgeStyle = useHudStore((s) => s.bridgeStyle);
   const roadSuggestions = useHudStore((s) => s.roadSuggestions);
   const highlightedSuggestionId = useHudStore((s) => s.highlightedSuggestionId);
   const choosingRoadSuggestion = useHudStore((s) => s.choosingRoadSuggestion);
@@ -161,6 +174,7 @@ export function ToolDock() {
   const setActiveTool = useHudStore((s) => s.setActiveTool);
   const setRoadDrawMode = useHudStore((s) => s.setRoadDrawMode);
   const setBridgeHeightOffset = useHudStore((s) => s.setBridgeHeightOffset);
+  const setBridgeStyle = useHudStore((s) => s.setBridgeStyle);
   const hoverRoadSuggestion = useHudStore((s) => s.hoverRoadSuggestion);
   const applyRoadSuggestion = useHudStore((s) => s.applyRoadSuggestion);
   const cancelRoadSuggestions = useHudStore((s) => s.cancelRoadSuggestions);
@@ -170,10 +184,11 @@ export function ToolDock() {
   const setOverlayMode = useHudStore((s) => s.setOverlayMode);
 
   const isRoadLineTool =
+    activeTool === 'metro_track' ||
     activeTool === 'road_2lane' ||
     activeTool === 'road_4lane' ||
-    activeTool === 'road_tunnel' ||
-    activeTool === 'road_mountain_tunnel';
+    activeTool === 'road_ramp' ||
+    activeTool === 'road_elevated';
   const isRoadTransitCat = ROAD_TRANSIT_TOOLS.some((t) => t.id === activeTool);
   const isZoneCat = activeTool === 'zone_r' || activeTool === 'zone_c' || activeTool === 'zone_i';
   const isUtilityCat = UTILITY_POWER_TOOLS.some((t) => t.id === activeTool);
@@ -412,7 +427,10 @@ export function ToolDock() {
                       C
                     </span>
 
-                    {(activeTool === 'road_2lane' || activeTool === 'road_4lane') && (
+                    {(activeTool === 'road_2lane' ||
+                      activeTool === 'road_4lane' ||
+                      activeTool === 'road_ramp' ||
+                      activeTool === 'road_elevated') && (
                       <div className="ml-1.5 flex items-center gap-1 border-l border-stone-600/70 pl-2">
                         <span className="text-[11px] text-stone-300">橋高</span>
                         <button
@@ -436,6 +454,27 @@ export function ToolDock() {
                         >
                           <Plus className="h-3 w-3" />
                         </button>
+                        <div className="ml-1 flex flex-wrap items-center gap-0.5 border-l border-stone-600/70 pl-1.5">
+                          <span className="mr-0.5 text-[11px] text-stone-300">橋型</span>
+                          {BRIDGE_STYLES.map((st) => (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() => setBridgeStyle(st)}
+                              title={BRIDGE_STYLE_SPECS[st].traitLabel}
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                                bridgeStyle === st
+                                  ? 'bg-cyan-400 text-stone-950'
+                                  : 'bg-stone-800 text-stone-300 hover:bg-stone-700 hover:text-white'
+                              }`}
+                            >
+                              {BRIDGE_STYLE_LABELS[st]}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="mt-1 text-[10px] text-cyan-200/90">
+                          特性：{BRIDGE_STYLE_SPECS[bridgeStyle].traitLabel}
+                        </div>
                       </div>
                     )}
                   </div>

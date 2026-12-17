@@ -118,6 +118,29 @@ export class CableCarSystem {
   private nextCabinSeq = 1;
   private rng = 7331;
 
+  public saveState() {
+    return structuredClone({
+      totalPassengersCarried: this.totalPassengersCarried,
+      tripsCompleted: this.tripsCompleted,
+      nextCabinSeq: this.nextCabinSeq,
+      rng: this.rng,
+      cabins: Array.from(this.cabins.entries()),
+      stationStats: Array.from(this.stationStats.entries()),
+    });
+  }
+
+  public loadState(saved: ReturnType<CableCarSystem['saveState']>): void {
+    const data = structuredClone(saved);
+    this.totalPassengersCarried = data.totalPassengersCarried;
+    this.tripsCompleted = data.tripsCompleted;
+    this.nextCabinSeq = data.nextCabinSeq;
+    this.rng = data.rng;
+    this.cabins.clear();
+    for (const [id, value] of data.cabins) this.cabins.set(id, value);
+    this.stationStats.clear();
+    for (const [id, value] of data.stationStats) this.stationStats.set(id, value);
+  }
+
   private rand(): number {
     this.rng = (this.rng * 1664525 + 1013904223) >>> 0;
     return this.rng / 4294967296;

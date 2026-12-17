@@ -13,7 +13,13 @@ import {
   isGroundRoadType,
   isTunnelRoadType,
 } from '../sim/road/RoadElevation';
-import { ROAD_SPECS, type RoadDrawMode, type RoadType, type Vec2 } from '../sim/road/RoadTypes';
+import {
+  ROAD_SPECS,
+  type BridgeStyle,
+  type RoadDrawMode,
+  type RoadType,
+  type Vec2,
+} from '../sim/road/RoadTypes';
 import {
   planRoadRouteSuggestions,
   type RoadRouteSuggestion,
@@ -48,6 +54,8 @@ export type SelectionTarget =
   | { kind: 'building'; id: string }
   | { kind: 'service'; id: string }
   | { kind: 'road'; id: string }
+  | { kind: 'incident'; id: string }
+  | { kind: 'disaster'; id: string }
   | null;
 
 type RoadDraftStep =
@@ -73,6 +81,7 @@ export class ToolController {
   private activeTool: ActiveTool = 'select';
   private roadDrawMode: RoadDrawMode = 'straight';
   private bridgeHeightOffset = 0;
+  private bridgeStyle: BridgeStyle = 'cable_stayed';
   private zoneBrushMode: ZoneBrushMode = 'paint';
   private zoneBrushSize: ZoneBrushSize = 'md';
   private terraformBrushSize: TerraformBrushSize = 'md';
@@ -135,6 +144,7 @@ export class ToolController {
     private readonly onSelectionChanged: (target: SelectionTarget) => void,
     private readonly onRequestExitTool?: () => void,
     private readonly onPlaySound?: (sfx: SoundEffectId) => void,
+    private readonly onSelectMapPoint?: (pos: Vec2) => boolean,
   ) {
     // Snap cursor ring
     const ringGeo = new THREE.RingGeometry(1.1, 1.75, 24);
@@ -370,6 +380,16 @@ export class ToolController {
     return this.bridgeHeightOffset;
   }
 
+  public setBridgeStyle(style: BridgeStyle): void {
+    if (this.bridgeStyle === style) return;
+    this.bridgeStyle = style;
+    this.onModeChanged();
+  }
+
+  public getBridgeStyle(): BridgeStyle {
+    return this.bridgeStyle;
+  }
+
   public getRoadSuggestions(): {
     suggestions: RoadRouteSuggestion[];
     highlightedId: string | null;
@@ -578,12 +598,13 @@ export class ToolController {
 
   private isRoadTool(
     tool: ActiveTool,
-  ): tool is 'road_2lane' | 'road_4lane' | 'road_tunnel' | 'road_mountain_tunnel' {
+  ): tool is 'road_2lane' | 'road_4lane' | 'road_ramp' | 'road_elevated' | 'metro_track' {
     return (
       tool === 'road_2lane' ||
       tool === 'road_4lane' ||
-      tool === 'road_tunnel' ||
-      tool === 'road_mountain_tunnel'
+      tool === 'road_ramp' ||
+      tool === 'road_elevated' ||
+      tool === 'metro_track'
     );
   }
 
@@ -623,18 +644,34 @@ export class ToolController {
         return 'desalination_plant';
       case 'service_water_well':
         return 'water_well';
+      case 'service_moisture_collector':
+        return 'moisture_collector';
       case 'service_incinerator':
         return 'incinerator';
+      case 'service_metro_station':
+        return 'metro_station';
       case 'service_bus_stop':
         return 'bus_stop';
+      case 'service_parking_lot':
+        return 'parking_lot';
+      case 'service_parking_garage':
+        return 'parking_garage';
       case 'service_ferry_pier':
         return 'ferry_pier';
+      case 'service_lighthouse':
+        return 'lighthouse';
       case 'service_cable_car_station':
         return 'cable_car_station';
       case 'service_helipad':
         return 'helipad';
       case 'service_airport':
         return 'airport';
+      case 'service_airport_runway':
+        return 'airport_runway';
+      case 'service_airport_terminal':
+        return 'airport_terminal';
+      case 'service_airport_tower':
+        return 'airport_tower';
       case 'service_fire':
         return 'fire';
       case 'service_police':
@@ -649,6 +686,8 @@ export class ToolController {
         return 'university';
       case 'service_stadium':
         return 'stadium';
+      case 'service_dome':
+        return 'dome';
       case 'service_city_hall':
         return 'city_hall';
       case 'service_skyscraper':
@@ -712,12 +751,7 @@ export class ToolController {
     }
     if (this.isRoadTool(this.activeTool)) {
       this.onStatusChanged({
-        hint:
-          this.activeTool === 'road_mountain_tunnel'
-            ? '點擊山麓或地面設定穿山隧道入口（貫穿山體 · ESC 結束）'
-            : this.activeTool === 'road_tunnel'
-              ? '點擊地面或既有道路設定地下隧道入口（可穿山越河 · ESC 結束）'
-              : '點擊地面或既有道路設定起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）',
+        hint: '點擊地面或既有道路設定起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）',
       });
     }
   }
@@ -797,11 +831,7 @@ export class ToolController {
         this.guideLine.visible = false;
         this.controlMarker.visible = false;
         const defaultGroundHint =
-          this.activeTool === 'road_mountain_tunnel'
-            ? '點擊山麓或地面設定穿山隧道入口（貫穿山體 · ESC 結束）'
-            : this.activeTool === 'road_tunnel'
-              ? '點擊地面或既有道路設定地下隧道入口（可穿山越河 · ESC 結束）'
-              : '點擊地面設定道路起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）';
+          '點擊地面設定道路起點（遇水域/低谷自動架橋 · [ ] 調橋高 · ESC 結束）';
         this.onStatusChanged({
           hint: inWater
             ? '起點不可位於水中'
@@ -967,6 +997,37 @@ export class ToolController {
         cost: spec.cost,
         error: check.valid ? undefined : check.reason,
       });
+      return;
+    }
+
+    if (this.activeTool === 'road_smooth') {
+      this.previewMesh.visible = false;
+      this.hideZoneBrush();
+      this.hideServicePreview();
+      this.hideBulldozeHighlight();
+
+      const nearSeg = this.world.roads.findSegmentNear(rawPos, 24);
+      const y = this.world.terrain.getHeightAt(rawPos.x, rawPos.z);
+      if (nearSeg) {
+        this.snapRingMat.color.setHex(0x34d399);
+        this.snapRing.scale.setScalar(3.6);
+        this.snapRing.position.set(rawPos.x, y + 0.35, rawPos.z);
+        this.snapRing.visible = true;
+        this.onStatusChanged({
+          hint: '自動修路：點擊此處即可自動修順周邊道路與路口（不需對準節點）',
+          valid: true,
+          snapKind: 'segment',
+        });
+      } else {
+        this.snapRingMat.color.setHex(0x94a3b8);
+        this.snapRing.scale.setScalar(2.6);
+        this.snapRing.position.set(rawPos.x, y + 0.35, rawPos.z);
+        this.snapRing.visible = true;
+        this.onStatusChanged({
+          hint: '自動修路：請移至任意道路附近點擊一下即可自動修順',
+          valid: false,
+        });
+      }
       return;
     }
 
@@ -1175,14 +1236,9 @@ export class ToolController {
       }
     }
 
-    const kindBadge =
-      roadType === 'road_mountain_tunnel'
-        ? ' · 穿山隧道'
-        : roadType === 'road_tunnel'
-          ? ' · 地下隧道'
-          : check.isBridge
-            ? ` · 自動橋梁${this.bridgeHeightOffset > 0 ? ` (+${this.bridgeHeightOffset}m)` : ''}`
-            : '';
+    const kindBadge = check.isBridge
+      ? ` · 自動橋梁${this.bridgeHeightOffset > 0 ? ` (+${this.bridgeHeightOffset}m)` : ''}`
+      : '';
 
     const invalidHint =
       this.roadSuggestions.length > 0
@@ -1203,7 +1259,14 @@ export class ToolController {
   }
 
   private commitRoad(start: Vec2, control: Vec2, end: Vec2, roadType: RoadType): boolean {
-    const res = this.world.buildRoad(start, control, end, roadType, this.bridgeHeightOffset);
+    const res = this.world.buildRoad(
+      start,
+      control,
+      end,
+      roadType,
+      this.bridgeHeightOffset,
+      this.bridgeStyle,
+    );
     if (!res.ok) {
       this.onPlaySound?.('error');
       this.onStatusChanged({
@@ -1285,7 +1348,8 @@ export class ToolController {
           toolService === 'water' ||
           toolService === 'water_treatment' ||
           toolService === 'power_hydro' ||
-          toolService === 'ferry_pier'
+          toolService === 'ferry_pier' ||
+          toolService === 'lighthouse'
             ? 'service_water'
             : toolService === 'power' ||
                 toolService === 'power_solar' ||
@@ -1294,6 +1358,7 @@ export class ToolController {
               ? 'service_power'
               : toolService === 'airport' ||
                   toolService === 'stadium' ||
+                  toolService === 'dome' ||
                   toolService === 'city_hall' ||
                   toolService === 'university' ||
                   toolService === 'hospital' ||
@@ -1311,6 +1376,29 @@ export class ToolController {
           hint: res.reason ?? '無法放置',
           valid: false,
           error: res.reason,
+        });
+      }
+      return;
+    }
+
+    if (this.activeTool === 'road_smooth') {
+      const res = this.world.smoothRoadJunctionAt(hit);
+      if (res.ok) {
+        this.onPlaySound?.('road_build');
+        this.onWorldVisualsChanged();
+        const parts: string[] = [];
+        if ((res.mergedNodes ?? 0) > 0) parts.push(`合併 ${res.mergedNodes} 個重疊節點`);
+        if ((res.removedSegments ?? 0) > 0) parts.push(`移除 ${res.removedSegments} 條重複/畸形路段`);
+        if ((res.updatedCount ?? 0) > 0) parts.push(`修順 ${res.updatedCount} 條路段`);
+        this.onStatusChanged({
+          hint: parts.length > 0 ? `已自動修路：${parts.join('、')}` : '已自動修順周邊道路',
+          valid: true,
+        });
+      } else {
+        this.onPlaySound?.('error');
+        this.onStatusChanged({
+          hint: res.reason ?? '請點擊道路附近位置',
+          valid: false,
         });
       }
       return;
@@ -1478,6 +1566,9 @@ export class ToolController {
         this.leftDownPos = null;
         if (dist < 5) {
           const hit = this.raycastTerrain(e.clientX, e.clientY);
+          if (hit && this.onSelectMapPoint?.(hit)) {
+            return;
+          }
           const airPt = new THREE.Vector3();
           let pickedAircraftId: string | null = null;
           let bestCamDistSq = Infinity;
@@ -1512,12 +1603,25 @@ export class ToolController {
               this.onPlaySound?.('select_entity');
               this.onSelectionChanged({ kind: 'cable_car', id: pickedCabinId });
             } else if (hit) {
+            const incident = this.world.emergency.findIncidentNear(hit, 7.2);
+            const activeDis = this.world.emergency.activeDisaster;
+            const hitDisaster =
+              activeDis &&
+              Math.hypot(hit.x - activeDis.x, hit.z - activeDis.z) <=
+                (activeDis.kind === 'volcano_eruption' ? 28 : 20);
+            if (incident) {
+              this.onPlaySound?.('select_entity');
+              this.onSelectionChanged({ kind: 'incident', id: incident.id });
+            } else if (hitDisaster && activeDis) {
+              this.onPlaySound?.('select_entity');
+              this.onSelectionChanged({ kind: 'disaster', id: activeDis.id });
+            } else {
             const vehicle = this.world.traffic.findVehicleNear(hit, 3.8);
             if (vehicle) {
               this.onPlaySound?.('select_vehicle');
               this.onSelectionChanged({ kind: 'vehicle', id: vehicle.id });
             } else {
-              const boat = this.world.boats.findBoatNear(hit, 5.5);
+              const boat = this.world.boats.findBoatNear(hit, 8.5);
               if (boat) {
                 this.onPlaySound?.('select_boat');
                 this.onSelectionChanged({ kind: 'boat', id: boat.id });
@@ -1550,6 +1654,7 @@ export class ToolController {
                   }
                 }
               }
+            }
             }
           }
           }

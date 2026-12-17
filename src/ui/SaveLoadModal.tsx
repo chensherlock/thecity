@@ -40,43 +40,55 @@ export function SaveLoadModal() {
     if (saveModalOpen) {
       setNameInput(snapshot.cityName);
       setStatusMsg(null);
-      void refreshSlots();
+      void refreshSlots().catch(() => setStatusMsg('無法取得存檔清單，請確認瀏覽器的儲存權限。'));
     }
   }, [saveModalOpen, snapshot.cityName]);
 
   if (!saveModalOpen) return null;
 
   const handleSaveSlot = async (slotId: SaveSlotId, label: string) => {
-    const data = exportWorldState();
-    if (!data) return;
-    const meta: SaveSlotMeta = {
-      id: slotId,
-      label,
-      cityName: snapshot.cityName,
-      savedAt: data.savedAt,
-      population: snapshot.population,
-      treasury: snapshot.treasury,
-      day: snapshot.clock.day,
-    };
-    await saveToSlot(slotId, data, meta);
-    await refreshSlots();
-    setStatusMsg(`已儲存至${label}`);
+    try {
+      const data = exportWorldState();
+      if (!data) return;
+      const meta: SaveSlotMeta = {
+        id: slotId,
+        label,
+        cityName: snapshot.cityName,
+        savedAt: data.savedAt,
+        population: snapshot.population,
+        treasury: snapshot.treasury,
+        day: snapshot.clock.day,
+      };
+      await saveToSlot(slotId, data, meta);
+      await refreshSlots();
+      setStatusMsg(`已儲存至${label}`);
+    } catch {
+      setStatusMsg('儲存失敗，請先匯出城市 JSON 備份，並檢查瀏覽器儲存空間。');
+    }
   };
 
   const handleLoadSlot = async (slotId: SaveSlotId, label: string) => {
-    const entry = await loadFromSlot(slotId);
-    if (!entry) {
-      setStatusMsg(`${label}目前無存檔資料`);
-      return;
+    try {
+      const entry = await loadFromSlot(slotId);
+      if (!entry) {
+        setStatusMsg(`${label}目前無存檔資料`);
+        return;
+      }
+      loadWorldState(entry.data);
+      setStatusMsg(`已成功讀取${label}`);
+    } catch {
+      setStatusMsg('讀取失敗，請確認存檔完整或改用其他備份。');
     }
-    loadWorldState(entry.data);
-    setStatusMsg(`已成功讀取${label}`);
   };
 
   const handleDeleteSlot = async (slotId: SaveSlotId, label: string) => {
-    await deleteSaveSlot(slotId);
-    await refreshSlots();
-    setStatusMsg(`已刪除${label}`);
+    try {
+      await deleteSaveSlot(slotId);
+      await refreshSlots();
+      setStatusMsg(`已刪除${label}`);
+    } catch {
+      setStatusMsg('刪除失敗，請確認瀏覽器的儲存權限。');
+    }
   };
 
   const handleExportJson = () => {
@@ -256,7 +268,7 @@ export function SaveLoadModal() {
         </div>
 
         {statusMsg && (
-          <div className="mt-3 rounded-lg bg-amber-400/15 px-3 py-1.5 text-center text-xs font-medium text-amber-200">
+          <div role="status" className="mt-3 rounded-lg bg-amber-400/15 px-3 py-1.5 text-center text-xs font-medium text-amber-200">
             {statusMsg}
           </div>
         )}

@@ -8,6 +8,7 @@ import type { Building } from '../zoning/ZoneTypes';
 import {
   SERVICE_SPECS,
   type BuildingUtilityStatus,
+  type DomeEventKind,
   type SegmentCoverage,
   type ServiceBuilding,
   type ServiceType,
@@ -21,6 +22,43 @@ export interface ServicePlacementCheck {
   angle: number;
   nearestSegmentId: string | null;
   y: number;
+  foundationDepth?: number;
+}
+
+// Sample a rotated flat slab (helipad / airport runway / airport) across its full footprint
+// so uphill terrain never pokes through the deck and the foundation skirt reaches the lowest edge.
+function flatPadBase(
+  terrain: TerrainData,
+  pos: Vec2,
+  angle: number,
+  halfWidth: number,
+  halfLength: number,
+  stepsX = 8,
+  stepsZ = 16,
+) {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  let high = -Infinity;
+  let low = Infinity;
+  for (let i = -stepsX; i <= stepsX; i++) {
+    const lx = (i / stepsX) * halfWidth;
+    for (let j = -stepsZ; j <= stepsZ; j++) {
+      const lz = (j / stepsZ) * halfLength;
+      const wx = pos.x + lx * c + lz * s;
+      const wz = pos.z + lz * c - lx * s;
+      const h = terrain.getHeightAt(wx, wz);
+      if (h > high) high = h;
+      if (h < low) low = h;
+    }
+  }
+  return { y: high + 0.14, foundationDepth: high - low + 0.8 };
+}
+
+function getFlatPadMetrics(type: ServiceType, terrain: TerrainData, pos: Vec2, angle: number) {
+  if (type === 'helipad') return flatPadBase(terrain, pos, angle, 4.3, 4.3, 6, 6);
+  if (type === 'airport_runway') return flatPadBase(terrain, pos, angle, 8.0, 30.8, 6, 20);
+  if (type === 'airport') return flatPadBase(terrain, pos, angle, 9.2, 17.8, 6, 14);
+  return null;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -60,6 +98,16 @@ export class ServiceSystem {
       return { valid: false, reason: '超出可建範圍', angle: 0, nearestSegmentId: null, y: 2.2 };
     }
 
+    if (terrain.isInVolcanoNoBuildZone(pos.x, pos.z, spec.size * 0.45)) {
+      return {
+        valid: false,
+        reason: '火山禁建區（火山口至山腳）禁止興建建築物',
+        angle: 0,
+        nearestSegmentId: null,
+        y: terrain.getHeightAt(pos.x, pos.z),
+      };
+    }
+
     const y = terrain.getHeightAt(pos.x, pos.z);
     if (type === 'ferry_pier') {
       if (y < terrain.waterLevel + 0.1 || terrain.getSlopeAt(pos.x, pos.z) >= 0.42) {
@@ -73,14 +121,22 @@ export class ServiceSystem {
       return { valid: false, reason: '地形過陡或位於水域', angle: 0, nearestSegmentId: null, y };
     }
 
-    if (spec.requiresNearWater && !terrain.isNearWater(pos.x, pos.z, 26)) {
-      return { valid: false, reason: '需鄰近水域興建', angle: 0, nearestSegmentId: null, y };
+    const nearWaterRadius = type === 'desalination_plant' ? 16 : 26;
+    if (spec.requiresNearWater && !terrain.isNearWater(pos.x, pos.z, nearWaterRadius)) {
+      return {
+        valid: false,
+        reason: type === 'desalination_plant' ? '海水淡化廠必須靠海／緊鄰水邊興建' : '需鄰近水域興建',
+        angle: 0,
+        nearestSegmentId: null,
+        y,
+      };
     }
 
     // Check overlap with road segments & locate nearest road (or metro track for metro_station)
     let nearestGroundSegId: string | null = null;
     let nearestGroundPt: Vec2 | null = null;
-    let nearestGroundDistSq = 24 * 24;
+    const roadSnapRange = Math.max(24, spec.size * 0.5 + 16);
+    let nearestGroundDistSq = roadSnapRange * roadSnapRange;
 
     let nearestMetroSegId: string | null = null;
     let nearestMetroPt: Vec2 | null = null;
@@ -159,6 +215,9 @@ export class ServiceSystem {
       }
     }
 
+    if (type === 'metro_station' && !nearestMetroSegId) {
+      return { valid: false, reason: '請先在 28 公尺內鋪設捷運軌道', angle: 0, nearestSegmentId: null, y };
+    }
     const useMetroAttach = type === 'metro_station' && nearestMetroSegId !== null;
     const nearestSegId = useMetroAttach ? nearestMetroSegId : nearestGroundSegId;
     const nearestPt = useMetroAttach ? nearestMetroPt : nearestGroundPt;
@@ -203,11 +262,12 @@ export class ServiceSystem {
       };
     }
 
+    const padBase = getFlatPadMetrics(type, terrain, pos, angle);
     return {
       valid: true,
       angle,
       nearestSegmentId: nearestSegId,
-      y,
+      ...(padBase ?? { y }),
     };
   }
 
@@ -231,10 +291,40 @@ export class ServiceSystem {
       type,
       x: pos.x,
       y: check.y,
+      ...(check.foundationDepth !== undefined ? { foundationDepth: check.foundationDepth } : {}),
       z: pos.z,
       angle: check.angle,
       size: spec.size,
       nearestSegmentId: check.nearestSegmentId,
+      ...(type === 'dome'
+        ? {
+            domeEvent: 'none' as DomeEventKind,
+            domeEventTimer: 8,
+            domeCrowdPhase: 'idle' as const,
+            domeAttendance: 0,
+            domeDispersalTimer: 0,
+            domeNextEventIndex: 0,
+            domeManualOverride: false,
+          }
+        : {}),
+      ...(type === 'parking_lot'
+        ? {
+            parkedCars: [
+              { slotIndex: 0, kind: 'sedan' as const, colorIndex: 0 },
+              { slotIndex: 2, kind: 'suv' as const, colorIndex: 2 },
+            ],
+            parkingServed: 2,
+          }
+        : type === 'parking_garage'
+          ? {
+              parkedCars: [
+                { slotIndex: 6, kind: 'sedan' as const, colorIndex: 1 },
+                { slotIndex: 8, kind: 'suv' as const, colorIndex: 3 },
+                { slotIndex: 9, kind: 'taxi' as const, colorIndex: 4 },
+              ],
+              parkingServed: 3,
+            }
+          : {}),
     };
     this.buildings.set(id, building);
 
@@ -260,6 +350,111 @@ export class ServiceSystem {
     this.version += 1;
     this.recomputeCoverage(roads, terrain, zones);
     return { ok: true, refund };
+  }
+
+  public setDomeEvent(id: string, event: DomeEventKind): boolean {
+    const b = this.buildings.get(id);
+    if (!b || b.type !== 'dome') return false;
+    const prevEvent = b.domeEvent ?? 'none';
+    b.domeEvent = event;
+    if (event === 'none') {
+      b.domeManualOverride = false;
+      b.domeEventTimer = 28;
+      if (prevEvent !== 'none' || (b.domeAttendance ?? 0) > 10) {
+        b.domeCrowdPhase = 'dispersing';
+        b.domeDispersalTimer = 16;
+      } else {
+        b.domeCrowdPhase = 'idle';
+        b.domeDispersalTimer = 0;
+        b.domeAttendance = 0;
+      }
+    } else {
+      b.domeManualOverride = true;
+      b.domeEventTimer = 28;
+      b.domeCrowdPhase = 'arriving';
+      b.domeDispersalTimer = 0;
+    }
+    return true;
+  }
+
+  public tickDomeEvents(dt: number, hourOfDay = 12, population = 0): void {
+    const eventCycle: DomeEventKind[] = ['concert', 'baseball', 'esports', 'expo'];
+    const isNightCurfew = hourOfDay >= 23 || hourOfDay < 9;
+    const canStartNewEvent = hourOfDay >= 9 && hourOfDay < 22;
+
+    for (const b of this.buildings.values()) {
+      if (b.type !== 'dome') continue;
+
+      if (!b.domeEvent) {
+        b.domeEvent = 'none';
+        b.domeEventTimer = 8;
+        b.domeCrowdPhase = 'idle';
+        b.domeAttendance = 0;
+        b.domeDispersalTimer = 0;
+        b.domeNextEventIndex = 0;
+        b.domeManualOverride = false;
+      }
+
+      // Late-night curfew (23:00–08:59): end non-manual events and stay closed overnight
+      if (isNightCurfew && b.domeEvent !== 'none' && !b.domeManualOverride) {
+        b.domeEvent = 'none';
+        b.domeCrowdPhase = 'dispersing';
+        b.domeDispersalTimer = 16;
+        b.domeEventTimer = 24;
+      }
+
+      const targetAttendance = Math.min(12000, Math.max(120, Math.round(population * 0.48 + 180)));
+
+      if (b.domeEvent !== 'none') {
+        b.domeEventTimer = (b.domeEventTimer ?? 28) - dt;
+        const currAtt = b.domeAttendance ?? 0;
+        const rampRate = Math.max(25, targetAttendance / 8);
+        b.domeAttendance = Math.min(targetAttendance, Math.round(currAtt + rampRate * dt));
+        b.domeCrowdPhase = b.domeAttendance < targetAttendance * 0.8 ? 'arriving' : 'active';
+        b.domeDispersalTimer = 0;
+
+        if (b.domeEventTimer <= 0) {
+          // Event ends -> enter dispersal phase so crowds visibly leave the dome
+          b.domeEvent = 'none';
+          b.domeManualOverride = false;
+          b.domeCrowdPhase = 'dispersing';
+          b.domeDispersalTimer = 16;
+          b.domeEventTimer = 30;
+        }
+      } else {
+        // No active event: either dispersing crowd from a just-ended event or resting idle
+        if ((b.domeDispersalTimer ?? 0) > 0) {
+          b.domeDispersalTimer = Math.max(0, (b.domeDispersalTimer ?? 0) - dt);
+          b.domeCrowdPhase = 'dispersing';
+          const drainRate = Math.max(30, targetAttendance / 12);
+          b.domeAttendance = Math.max(0, Math.round((b.domeAttendance ?? 0) - drainRate * dt));
+          if (b.domeDispersalTimer <= 0) {
+            b.domeCrowdPhase = 'idle';
+            b.domeAttendance = 0;
+          }
+        } else {
+          b.domeCrowdPhase = 'idle';
+          b.domeAttendance = 0;
+        }
+
+        // Only count down toward the next scheduled event during daytime/evening hours
+        if (canStartNewEvent) {
+          b.domeEventTimer = (b.domeEventTimer ?? 28) - dt;
+          if (b.domeEventTimer <= 0) {
+            const idx = (b.domeNextEventIndex ?? 0) % eventCycle.length;
+            b.domeEvent = eventCycle[idx];
+            b.domeNextEventIndex = (idx + 1) % eventCycle.length;
+            b.domeEventTimer = 28;
+            b.domeCrowdPhase = 'arriving';
+            b.domeDispersalTimer = 0;
+            b.domeManualOverride = false;
+          }
+        } else {
+          // Overnight: keep closed and ready for daytime schedule
+          b.domeEventTimer = Math.max(6, b.domeEventTimer ?? 12);
+        }
+      }
+    }
   }
 
   public findServiceNear(pos: Vec2, maxDist = 5.4): ServiceBuilding | null {
@@ -461,22 +656,24 @@ export class ServiceSystem {
     roads: RoadGraph,
     terrain: TerrainData,
     zones: ZoneSystem,
-    options?: { infiniteUtilities?: boolean },
+    options?: { infiniteUtilities?: boolean; utilityRadiusMult?: number; utilitySupplyMult?: number },
   ): void {
     this.segmentCoverage.clear();
     this.segmentLandValue.clear();
     this.buildingUtilityStatus.clear();
 
     const infiniteUtilities = options?.infiniteUtilities ?? false;
+    const utilityRadiusMult = options?.utilityRadiusMult ?? 1.0;
+    const utilitySupplyMult = options?.utilitySupplyMult ?? 1.0;
 
     // Refresh nearestSegmentId attachments after road edits
     for (const b of this.buildings.values()) {
-      if (b.nearestSegmentId && !roads.segments.has(b.nearestSegmentId)) {
-        const near = roads.findSegmentNear({ x: b.x, z: b.z }, 28);
-        b.nearestSegmentId = near ? near.id : null;
-      } else if (!b.nearestSegmentId) {
-        const near = roads.findSegmentNear({ x: b.x, z: b.z }, 28);
-        b.nearestSegmentId = near ? near.id : null;
+      const metro = b.type === 'metro_station';
+      const attached = b.nearestSegmentId && roads.segments.get(b.nearestSegmentId);
+      if (!attached || (attached.type === 'metro_track') !== metro) {
+        const near = roads.findSegmentNear(b, 28, s => metro ? s.type === 'metro_track' :
+          isGroundRoadType(s.type) || s.type === 'road_ramp');
+        b.nearestSegmentId = near?.id ?? null;
       }
     }
 
@@ -520,7 +717,11 @@ export class ServiceSystem {
       SERVICE_SPECS.incinerator.coverageRadius,
       roads,
     );
-    const busCov = this.computeRoadCoverageForTypes(['bus_stop'], SERVICE_SPECS.bus_stop.coverageRadius, roads);
+    const busCov = this.computeRoadCoverageForTypes(
+      ['bus_stop', 'parking_lot', 'parking_garage'],
+      SERVICE_SPECS.parking_garage.coverageRadius,
+      roads,
+    );
     const metroCov = this.computeRoadCoverageForTypes(
       ['metro_station'],
       SERVICE_SPECS.metro_station.coverageRadius,
@@ -557,10 +758,13 @@ export class ServiceSystem {
       roads,
     );
 
+    const powerNeed = (b: Building) => 3 + b.level * 2;
     const powerSources: ServiceBuilding[] = [];
-    const waterSources: ServiceBuilding[] = [];
+    const waterProducers: ServiceBuilding[] = [];
+    const waterStorageTowers: ServiceBuilding[] = [];
     let powerSupply = 25;
     let waterSupply = 25;
+    let waterStorage = 0;
     let wasteCapacity = 30;
     let powerDemand = 0;
     let waterDemand = 0;
@@ -569,19 +773,33 @@ export class ServiceSystem {
     for (const s of this.buildings.values()) {
       const spec = SERVICE_SPECS[s.type];
       if (spec.powerOutput > 0) powerSources.push(s);
-      if (spec.waterOutput > 0) waterSources.push(s);
+      if (spec.waterOutput > 0) waterProducers.push(s);
+      if ((spec.waterStorage ?? 0) > 0) {
+        waterStorageTowers.push(s);
+        waterStorage += spec.waterStorage ?? 0;
+      }
       powerSupply += spec.powerOutput;
       waterSupply += spec.waterOutput;
       wasteCapacity += spec.wasteOutput ?? 0;
-      powerDemand += s.type === 'desalination_plant' ? 14 : 3;
+      powerDemand += s.type === 'desalination_plant' ? 14 : s.type === 'moisture_collector' ? 6 : 3;
       waterDemand += 2;
       wasteProduced += 1;
     }
 
+    // Water towers store & distribute water once actual water producers exist, but cannot produce water on their own
+    const waterSources: ServiceBuilding[] =
+      waterProducers.length > 0 ? [...waterProducers, ...waterStorageTowers] : [];
+
+    const facilityDemand = powerDemand;
     for (const b of zones.buildings.values()) {
-      powerDemand += 3 + b.level * 2;
+      powerDemand += powerNeed(b);
       waterDemand += 3 + b.level * 2;
       wasteProduced += 2 + b.level * 2;
+    }
+
+    if (utilitySupplyMult > 1.0) {
+      powerSupply = Math.round(powerSupply * utilitySupplyMult);
+      waterSupply = Math.round(waterSupply * utilitySupplyMult);
     }
 
     if (infiniteUtilities) {
@@ -603,7 +821,7 @@ export class ServiceSystem {
       let minD = Infinity;
       for (const s of sources) {
         const d = Math.hypot(b.x - s.x, b.z - s.z);
-        const r = SERVICE_SPECS[s.type].utilityRadius ?? 95;
+        const r = (SERVICE_SPECS[s.type].utilityRadius ?? 95) * utilityRadiusMult;
         if (d <= r && d < minD) minD = d;
       }
       return minD;
@@ -640,9 +858,9 @@ export class ServiceSystem {
         }
       }
       powerInReach.sort((a, b) => a.dist - b.dist);
-      let remPower = Math.max(0, powerSupply - this.buildings.size * 3);
+      let remPower = Math.max(0, powerSupply - facilityDemand);
       for (const entry of powerInReach) {
-        const need = 3 + entry.b.level * 2;
+        const need = powerNeed(entry.b);
         if (remPower >= need) {
           remPower -= need;
         } else {
@@ -804,6 +1022,7 @@ export class ServiceSystem {
       powerDemand,
       waterSupply,
       waterDemand,
+      waterStorage,
       wasteCapacity,
       wasteProduced,
       unpoweredCount,
@@ -815,6 +1034,67 @@ export class ServiceSystem {
     const cov = this.segmentCoverage.get(segmentId);
     if (!cov) return 0;
     return (cov.fire + cov.police + cov.clinic + cov.education + cov.park + cov.transit) / 6;
+  }
+
+  /**
+   * Computes external R/C/I demand lift generated by major transit hubs,
+   * universities, and iconic landmarks so growing cities never plateau in a closed loop.
+   */
+  public computeExternalDemandBoost(): { residential: number; commercial: number; industrial: number } {
+    let r = 0;
+    let c = 0;
+    let i = 0;
+    for (const s of this.buildings.values()) {
+      switch (s.type) {
+        case 'airport':
+          r += 0.1;
+          c += 0.18;
+          i += 0.12;
+          break;
+        case 'ferry_pier':
+          r += 0.05;
+          c += 0.07;
+          i += 0.05;
+          break;
+        case 'university':
+          r += 0.09;
+          c += 0.1;
+          i += 0.12;
+          break;
+        case 'school':
+          r += 0.05;
+          break;
+        case 'stadium':
+          r += 0.06;
+          c += 0.12;
+          break;
+        case 'city_hall':
+          r += 0.06;
+          c += 0.08;
+          i += 0.04;
+          break;
+        case 'skyscraper':
+        case 'skyscraper_twin':
+          r += 0.07;
+          c += 0.12;
+          break;
+        case 'bus_stop':
+        case 'parking_lot':
+        case 'parking_garage':
+        case 'cable_car_station':
+        case 'helipad':
+          r += 0.025;
+          c += 0.03;
+          break;
+        default:
+          break;
+      }
+    }
+    return {
+      residential: Math.min(0.32, r),
+      commercial: Math.min(0.36, c),
+      industrial: Math.min(0.32, i),
+    };
   }
 
   public computeHappiness(
@@ -868,7 +1148,9 @@ export class ServiceSystem {
   public refreshElevations(terrain: TerrainData): void {
     if (this.buildings.size === 0) return;
     for (const b of this.buildings.values()) {
-      b.y = terrain.getHeightAt(b.x, b.z);
+      const padBase = getFlatPadMetrics(b.type, terrain, b, b.angle);
+      if (padBase) Object.assign(b, padBase);
+      else b.y = terrain.getHeightAt(b.x, b.z);
     }
     this.version += 1;
   }
@@ -881,7 +1163,7 @@ export class ServiceSystem {
   }
 
   public serialize(): ServiceBuilding[] {
-    return Array.from(this.buildings.values()).map((b) => ({ ...b }));
+    return structuredClone(Array.from(this.buildings.values()));
   }
 
   public loadSnapshot(
@@ -893,7 +1175,10 @@ export class ServiceSystem {
     this.buildings.clear();
     let maxSeq = 0;
     for (const item of items) {
-      this.buildings.set(item.id, { ...item });
+      const building = { ...item };
+      const padBase = getFlatPadMetrics(item.type, terrain, item, item.angle);
+      if (padBase) Object.assign(building, padBase);
+      this.buildings.set(item.id, building);
       const m = /^svc_(\d+)$/.exec(item.id);
       if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
     }

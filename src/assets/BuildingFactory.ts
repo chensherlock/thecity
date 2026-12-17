@@ -355,8 +355,8 @@ function addHalfCylinderRoof(
 }
 
 function addPlinth(parent: THREE.Group, w = 6.2, d = 6.2, hex: number = PALETTE.plinthStone): void {
-  // Lower earth-retaining rim + upper paved stone terrace + front walkway step
-  addBox(parent, w + 0.14, 0.52, d + 0.14, 0, -0.4, 0, 0x787166, 0.95, 'plain');
+  // Deep earth-retaining foundation skirt + upper paved stone terrace + front walkway step
+  addBox(parent, w + 0.14, 1.8, d + 0.14, 0, -1.02, 0, 0x787166, 0.95, 'plain');
   addBox(parent, w, 0.24, d, 0, -0.04, 0, hex, 0.92, 'stone');
   addBox(parent, 1.9, 0.12, 0.75, 0, 0.09, d * 0.5 - 0.32, 0xbab2a4, 0.9, 'stone');
 }
@@ -498,7 +498,7 @@ function buildResidential(level: BuildingLevel, variant: number): THREE.Group {
       addBox(g, 2.2, 1.4, 0.16, 0.7, 0.08 + 0.95, 1.62, PALETTE.shopGlass, 0.28);
       addBox(g, 0.72, 1.4, 0.16, -1.3, 0.08 + 0.72, 1.62, PALETTE.doorWood);
       // Rooftop solar panel tilted slightly
-      const solar = addBox(g, 2.0, 0.12, 1.2, -0.6, 0.08 + 2.6, -0.4, 0x2d4e73, 0.35);
+      const solar = addBox(g, 2.0, 0.12, 1.2, -0.6, 0.08 + 2.6, -0.4, 0x11223b, 0.22);
       solar.rotation.x = 0.24;
       addBush(g, -2.2, 0.08, 2.1, 0.42);
       return g;
@@ -737,6 +737,68 @@ function buildResidential(level: BuildingLevel, variant: number): THREE.Group {
     }
     addBush(g, 1.5, 0.08 + 3.2, 1.3, 0.42);
     addBush(g, -1.4, 0.08 + 5.9, 1.2, 0.4);
+    return g;
+  }
+
+  if (level === 5) {
+    // Level 5 Supertall Residential Skyscrapers (28–40m tall)
+    if (style === 0) {
+      // 0: 星際雲霄超級住宅塔
+      addBox(g, 5.4, 8.0, 5.2, 0, 0.08 + 4.0, 0, wall);
+      addBox(g, 4.6, 10.5, 4.4, 0, 0.08 + 8.0 + 5.25, 0, PALETTE.shopGlass, 0.2);
+      addBox(g, 3.6, 10.0, 3.5, 0, 0.08 + 18.5 + 5.0, 0, wallAlt);
+      addBox(g, 2.5, 6.2, 2.5, 0, 0.08 + 28.5 + 3.1, 0, PALETTE.shopGlass, 0.2);
+      addCylinder(g, 0.08, 0.26, 5.5, 0, 0.08 + 37.2, 0, 0xe2e8f0, 8);
+      addBox(g, 0.35, 0.35, 0.35, 0, 0.08 + 40.1, 0, 0xf43f5e, 0.3);
+      return g;
+    }
+    if (style === 1) {
+      // 1: 雙峰天際空中官邸
+      addBox(g, 5.5, 3.2, 5.2, 0, 0.08 + 1.6, 0, 0x334155);
+      for (const tx of [-1.55, 1.55]) {
+        addBox(g, 2.1, 25.5, 4.2, tx, 0.08 + 3.2 + 12.75, 0, PALETTE.shopGlass, 0.2);
+        addBox(g, 1.6, 4.5, 3.2, tx, 0.08 + 28.7 + 2.25, 0, wall);
+        addCylinder(g, 0.06, 0.18, 3.6, tx, 0.08 + 34.8, 0, 0xf8fafc, 8);
+      }
+      addBox(g, 1.4, 2.0, 2.6, 0, 0.08 + 15.0, 0, 0x38bdf8, 0.25);
+      addBox(g, 1.4, 2.0, 2.6, 0, 0.08 + 24.5, 0, 0xfbbf24, 0.25);
+      return g;
+    }
+    if (style === 2) {
+      // 2: 翡翠天空生態巨塔
+      addBox(g, 5.4, 9.0, 5.0, 0, 0.08 + 4.5, 0, wall);
+      addBox(g, 4.7, 9.5, 4.3, -0.2, 0.08 + 9.0 + 4.75, 0, PALETTE.shopGlass, 0.22);
+      addBox(g, 3.9, 9.0, 3.6, 0.2, 0.08 + 18.5 + 4.5, 0, wallAlt);
+      addBox(g, 3.0, 6.0, 2.8, 0, 0.08 + 27.5 + 3.0, 0, PALETTE.shopGlass, 0.2);
+      addBush(g, 1.7, 0.08 + 9.0, 1.7, 0.55);
+      addBush(g, -1.5, 0.08 + 18.5, 1.5, 0.55);
+      addBush(g, 0, 0.08 + 33.5, 0.5, 0.65);
+      return g;
+    }
+    if (style === 3) {
+      // 3: 黃金皇冠百層地標宅
+      addBox(g, 5.4, 11.0, 5.2, 0, 0.08 + 5.5, 0, wall);
+      addBox(g, 4.4, 11.0, 4.2, 0, 0.08 + 11.0 + 5.5, 0, PALETTE.shopGlass, 0.2);
+      addBox(g, 3.3, 8.5, 3.2, 0, 0.08 + 22.0 + 4.25, 0, wallAlt);
+      addPyramidRoof(g, 2.4, 4.8, 0, 0.08 + 30.5 + 2.4, 0, 0xe9bf5a);
+      addCylinder(g, 0.06, 0.16, 4.0, 0, 0.08 + 37.0, 0, 0xfef08a, 8);
+      return g;
+    }
+    if (style === 4) {
+      // 4: 鑽石螺旋全景超高塔
+      addCylinder(g, 2.6, 2.9, 10.0, 0, 0.08 + 5.0, 0, wall, 8);
+      addCylinder(g, 2.25, 2.6, 11.0, 0, 0.08 + 15.5, 0, PALETTE.shopGlass, 8, 0.18);
+      addCylinder(g, 1.75, 2.2, 10.0, 0, 0.08 + 26.0, 0, PALETTE.shopGlass, 8, 0.18);
+      addPyramidRoof(g, 1.75, 4.2, 0, 0.08 + 33.1, 0, 0x38bdf8, 8);
+      return g;
+    }
+    // 5: 極光玻璃巨型雲端城
+    addBox(g, 5.4, 3.0, 5.2, 0, 0.08 + 1.5, 0, 0x334155);
+    addBox(g, 4.6, 28.0, 4.4, 0, 0.08 + 3.0 + 14.0, 0, PALETTE.shopGlass, 0.18);
+    for (const fy of [9.0, 16.0, 23.0, 30.0]) {
+      addBox(g, 4.85, 0.34, 4.65, 0, fy, 0, 0x38bdf8);
+    }
+    addBox(g, 3.2, 3.8, 3.0, 0, 0.08 + 32.9, 0, 0xe2e8f0);
     return g;
   }
 
@@ -1073,6 +1135,126 @@ function buildCommercial(level: BuildingLevel, variant: number): THREE.Group {
     return g;
   }
 
+  if (level === 5) {
+    // Level 5 Supertall Commercial Megatowers (32–44m tall)
+    if (style === 0) {
+      // 0: 雲端哈里發超級摩天塔 (Iconic Burj Khalifa Y-shaped spiral-stepped supertall spire)
+      const baseY = 0.08;
+      // Stepped podium collar
+      addCylinder(g, 2.85, 3.05, 2.0, 0, baseY + 1.0, 0, 0x334155, 6, 0.5);
+
+      // Central slender hexagonal core rising to 36.5m in tapered tiers
+      const coreTiers = [
+        { r1: 1.32, r2: 1.48, h: 12.0, y: 8.0, col: PALETTE.shopGlass },
+        { r1: 1.05, r2: 1.24, h: 11.0, y: 19.5, col: PALETTE.shopGlass },
+        { r1: 0.78, r2: 0.96, h: 8.5, y: 29.25, col: 0x38bdf8 },
+        { r1: 0.48, r2: 0.68, h: 4.5, y: 35.75, col: 0x7dd3fc },
+      ];
+      for (const ct of coreTiers) {
+        addCylinder(g, ct.r1, ct.r2, ct.h, 0, baseY + ct.y, 0, ct.col, 6, 0.16);
+      }
+
+      // 3 radial Y-plan wings at 0°, 120°, 240° with asymmetric Burj-style spiral setbacks
+      const wingSetbacks: Array<Array<{ dist: number; r: number; h: number }>> = [
+        [
+          { dist: 1.85, r: 0.82, h: 10.5 },
+          { dist: 1.22, r: 0.76, h: 18.5 },
+          { dist: 0.76, r: 0.62, h: 27.0 },
+        ],
+        [
+          { dist: 1.85, r: 0.82, h: 13.0 },
+          { dist: 1.22, r: 0.76, h: 21.5 },
+          { dist: 0.76, r: 0.62, h: 29.8 },
+        ],
+        [
+          { dist: 1.85, r: 0.82, h: 15.8 },
+          { dist: 1.22, r: 0.76, h: 24.2 },
+          { dist: 0.76, r: 0.62, h: 32.5 },
+        ],
+      ];
+      for (let w = 0; w < 3; w++) {
+        const ang = (w * Math.PI * 2) / 3;
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        for (const sb of wingSetbacks[w]) {
+          const wx = cosA * sb.dist;
+          const wz = sinA * sb.dist;
+          addCylinder(g, sb.r * 0.88, sb.r, sb.h, wx, baseY + 2.0 + sb.h * 0.5, wz, PALETTE.shopGlass, 8, 0.16);
+          // Crisp silver sky-terrace cap at each setback step
+          addCylinder(g, sb.r * 0.92, sb.r * 0.94, 0.34, wx, baseY + 2.0 + sb.h + 0.17, wz, 0xe2e8f0, 8, 0.35);
+        }
+      }
+
+      // Silver-white horizontal mechanical rings around the central core
+      for (const ring of [
+        { y: 14.0, r: 1.52 },
+        { y: 25.0, r: 1.22 },
+        { y: 33.5, r: 0.86 },
+        { y: 38.0, r: 0.54 },
+      ]) {
+        addCylinder(g, ring.r, ring.r, 0.32, 0, baseY + ring.y, 0, 0xe2e8f0, 6, 0.35);
+      }
+
+      // Iconic needle-thin telescoping metallic spire + red aviation warning beacon
+      addCylinder(g, 0.16, 0.34, 4.2, 0, baseY + 40.1, 0, 0xe2e8f0, 8, 0.25);
+      addCylinder(g, 0.04, 0.15, 5.5, 0, baseY + 44.95, 0, 0xf8fafc, 8, 0.2);
+      addBox(g, 0.28, 0.28, 0.28, 0, baseY + 47.85, 0, 0xf43f5e, 0.3);
+      return g;
+    }
+    if (style === 1) {
+      // 1: 雙子星天橋金融巨塔
+      addBox(g, 5.5, 3.4, 5.2, 0, 0.08 + 1.7, 0, 0x1e293b);
+      for (const tx of [-1.55, 1.55]) {
+        addBox(g, 2.1, 29.0, 4.2, tx, 0.08 + 3.4 + 14.5, 0, PALETTE.shopGlass, 0.18);
+        addPyramidRoof(g, 1.5, 3.8, tx, 0.08 + 34.3, 0, 0x38bdf8, 4);
+        addCylinder(g, 0.06, 0.18, 5.0, tx, 0.08 + 38.5, 0, 0xf8fafc, 8);
+      }
+      addBox(g, 1.4, 2.2, 2.4, 0, 0.08 + 18.5, 0, 0xe9bf5a, 0.25);
+      addBox(g, 1.4, 1.8, 2.2, 0, 0.08 + 27.0, 0, PALETTE.shopGlass, 0.2);
+      return g;
+    }
+    if (style === 2) {
+      // 2: 千禧鑽石尖頂世貿中心
+      addBox(g, 5.4, 4.2, 5.2, 0, 0.08 + 2.1, 0, 0x334155);
+      addCylinder(g, 2.15, 2.85, 27.5, 0, 0.08 + 4.2 + 13.75, 0, PALETTE.shopGlass, 6, 0.16);
+      addPyramidRoof(g, 2.15, 5.8, 0, 0.08 + 34.6, 0, 0x0ea5e9, 6);
+      addCylinder(g, 0.06, 0.22, 6.2, 0, 0.08 + 40.5, 0, 0xf8fafc, 8);
+      return g;
+    }
+    if (style === 3) {
+      // 3: 環球天際觀景總部大廈
+      addBox(g, 5.4, 12.0, 5.0, 0, 0.08 + 6.0, 0, wall);
+      addBox(g, 4.5, 16.0, 4.3, 0, 0.08 + 12.0 + 8.0, 0, PALETTE.shopGlass, 0.18);
+      addCylinder(g, 3.3, 2.8, 2.6, 0, 0.08 + 29.3, 0, 0x0284c7, 12);
+      addBox(g, 3.4, 5.0, 3.2, 0, 0.08 + 33.1, 0, PALETTE.shopGlass, 0.18);
+      addCylinder(g, 0.08, 0.25, 5.5, 0, 0.08 + 38.3, 0, 0xe9bf5a, 8);
+      return g;
+    }
+    if (style === 4) {
+      // 4: 黃金帝國超高層總部
+      addBox(g, 5.4, 12.5, 5.2, 0, 0.08 + 6.25, 0, wall);
+      addBox(g, 4.3, 12.0, 4.1, 0, 0.08 + 12.5 + 6.0, 0, wallAlt);
+      addBox(g, 3.2, 9.0, 3.0, 0, 0.08 + 24.5 + 4.5, 0, PALETTE.shopGlass, 0.2);
+      addBox(g, 2.2, 4.5, 2.1, 0, 0.08 + 33.5 + 2.25, 0, 0xe9bf5a);
+      addCylinder(g, 0.07, 0.24, 5.8, 0, 0.08 + 40.8, 0, 0xfef08a, 8);
+      return g;
+    }
+    // 5: 天穹極光國際地標巨塔
+    const stages = [
+      { w: 5.2, h: 6.5, y: 3.25 },
+      { w: 4.5, h: 6.5, y: 9.75 },
+      { w: 3.9, h: 6.5, y: 16.25 },
+      { w: 3.3, h: 6.5, y: 22.75 },
+      { w: 2.7, h: 6.5, y: 29.25 },
+    ];
+    for (const st of stages) {
+      addBox(g, st.w, st.h, st.w, 0, 0.08 + st.y, 0, PALETTE.shopGlass, 0.18);
+      addBox(g, st.w + 0.42, 0.36, st.w + 0.42, 0, 0.08 + st.y + st.h * 0.5, 0, 0x38bdf8);
+    }
+    addCylinder(g, 0.07, 0.28, 7.2, 0, 0.08 + 36.1, 0, 0xf8fafc, 8);
+    return g;
+  }
+
   // Level 4 Commercial Skyscrapers (18–24m iconic financial & tech skyscrapers)
   if (style === 0) {
     // 0: 國際金融雲頂中心
@@ -1356,7 +1538,7 @@ function buildIndustrial(level: BuildingLevel, variant: number): THREE.Group {
       addBox(g, 3.6, 1.8, 0.18, 0, 0.08 + 1.0, 2.52, PALETTE.shopGlass, 0.22);
       addBox(g, 2.6, 1.2, 0.18, -0.3, 0.08 + 4.9, 1.72, PALETTE.shopGlass, 0.22);
       // Rooftop solar array
-      const solar = addBox(g, 2.8, 0.14, 1.8, -0.3, 0.08 + 6.2, -0.2, 0x2d4e73, 0.35);
+      const solar = addBox(g, 2.8, 0.14, 1.8, -0.3, 0.08 + 6.2, -0.2, 0x11223b, 0.22);
       solar.rotation.x = 0.2;
       return g;
     }
@@ -1397,6 +1579,23 @@ function buildIndustrial(level: BuildingLevel, variant: number): THREE.Group {
     addBox(g, 2.4, 0.26, 0.32, 0, 0.08 + 2.6, -1.1, 0x94a3b8);
     g.userData.smokeEmitters = [
       { x: 0.1, y: 0.08 + 9.65, z: -1.5, scale: 1.15, color: 0x9ca3af, rate: 2.5 },
+    ] satisfies SmokeEmitterSpec[];
+    return g;
+  }
+
+  if (level === 5) {
+    // Level 5 Vertical Megafactory / Arcology Towers (24–33m tall)
+    addBox(g, 5.4, 9.0, 5.2, 0, 0.08 + 4.5, 0, 0x475569);
+    addBox(g, 4.6, 11.0, 4.4, 0, 0.08 + 9.0 + 5.5, 0, style % 2 === 0 ? 0xd4dde6 : PALETTE.shopGlass, 0.22);
+    addBox(g, 3.6, 7.5, 3.4, 0, 0.08 + 20.0 + 3.75, 0, style % 2 === 0 ? 0x3b9694 : 0x0ea5e9);
+    for (const fy of [9.0, 14.5, 20.0]) {
+      addBox(g, 4.9, 0.32, 4.7, 0, fy, 0, 0xe0a43b);
+    }
+    addCylinder(g, 0.36, 0.5, 5.5, -1.3, 0.08 + 30.2, -1.0, 0x64748b, 8);
+    addCylinder(g, 0.36, 0.5, 5.5, 1.3, 0.08 + 30.2, -1.0, 0x64748b, 8);
+    g.userData.smokeEmitters = [
+      { x: -1.3, y: 0.08 + 33.0, z: -1.0, scale: 1.25, color: 0xe2e8f0, rate: 2.2 },
+      { x: 1.3, y: 0.08 + 33.0, z: -1.0, scale: 1.25, color: 0xe2e8f0, rate: 2.2 },
     ] satisfies SmokeEmitterSpec[];
     return g;
   }

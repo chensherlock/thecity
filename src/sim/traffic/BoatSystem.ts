@@ -35,6 +35,7 @@ export interface PierStats {
 }
 
 export interface Boat {
+  rescueId?: string;
   id: string;
   kind: BoatKind;
   colorIndex: number;
@@ -112,15 +113,40 @@ export class BoatSystem {
   private nextSeq = 1;
   private rng = 4099;
 
+  public saveState() {
+    return structuredClone({
+      totalPassengersCarried: this.totalPassengersCarried,
+      ferryTripsCompleted: this.ferryTripsCompleted,
+      nextSeq: this.nextSeq,
+      rng: this.rng,
+      boats: Array.from(this.boats.entries()),
+      pierStats: Array.from(this.pierStats.entries()),
+    });
+  }
+
+  public loadState(saved: ReturnType<BoatSystem['saveState']>): void {
+    const data = structuredClone(saved);
+    this.totalPassengersCarried = data.totalPassengersCarried;
+    this.ferryTripsCompleted = data.ferryTripsCompleted;
+    this.nextSeq = data.nextSeq;
+    this.rng = data.rng;
+    this.boats.clear();
+    for (const [id, value] of data.boats) this.boats.set(id, value);
+    this.pierStats.clear();
+    for (const [id, value] of data.pierStats) this.pierStats.set(id, value);
+  }
+
   private rand(): number {
     this.rng = (this.rng * 1664525 + 1013904223) >>> 0;
     return this.rng / 4294967296;
   }
 
-  public getActivePassengers(): number {
+  public getActivePassengers(destinationServices?: ServiceSystem): number {
     let total = 0;
     for (const b of this.boats.values()) {
-      total += b.passengers;
+      // Passing ships without a local destination do not generate city revenue.
+      if (destinationServices && (!b.targetPierId || !destinationServices.buildings.has(b.targetPierId))) continue;
+      if (!b.rescueId) total += b.passengers;
     }
     return total;
   }
@@ -145,6 +171,8 @@ export class BoatSystem {
       for (let gx = minIdx; gx <= maxIdx; gx++) {
         const x = gx * CELL_STEP;
         if (terrain.getHeightAt(x, z) >= terrain.waterLevel - 0.35) continue;
+        // Desert oases are small freshwater lagoons — never spawn or route boats inside them
+        if (terrain.getOasisFactor(x, z) > 0) continue;
 
         // Gentle channel clearance check so rivers & shoreline coves stay connected
         if (
@@ -276,11 +304,39 @@ export class BoatSystem {
     return spans;
   }
 
+  public rescuePath(pier: Vec2 & {angle:number}, goal: Vec2, terrain: TerrainData, roads: RoadGraph, tide: number) {
+    if (this.builtTerrainRef !== terrain || this.builtTerrainVersion !== terrain.version) this.rebuildWaterGrid(terrain);
+    const end = this.findNearestWaterCell(goal.x, goal.z, 12);
+    const start = this.findNearestWaterCell(pier.x+Math.sin(pier.angle)*9.5, pier.z+Math.cos(pier.angle)*9.5, 22);
+    if (!start || !end) return;
+    const spans = this.collectBridgeSpans(roads,terrain,tide);
+    const keys = this.findCellPath(start.key,end.key,BOAT_AIR_DRAFT.ferry,spans);
+    if (!keys) return;
+    const route = [start.key,...keys].map(key=>{
+      const {x,z}=this.waterCells.get(key)!;
+      return {x,z,key};
+    });
+    // Check between grid centres as well, including the final reach of the rescue line.
+    for (let i=0;i<route.length;i++) {
+      const a=route[i], b=route[i+1] ?? goal;
+      const n=Math.max(1,Math.ceil(Math.hypot(b.x-a.x,b.z-a.z)));
+      let shore=false;
+      for (let j=0;j<=n;j++) {
+        const x=a.x+(b.x-a.x)*j/n, z=a.z+(b.z-a.z)*j/n;
+        if (!terrain.isWater(x,z)) shore=true;
+        if (shore && (i+1<route.length || terrain.isWater(x,z))) return;
+        if (this.isBlockedByBridgeSpans(x,z,BOAT_AIR_DRAFT.ferry,spans)) return;
+      }
+    }
+    return route;
+  }
+
   private findCellPath(
     startKey: string,
     endKey: string,
     airDraft = 0,
     bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }> = [],
   ): string[] | null {
     if (startKey === endKey) return [];
     const startCell = this.waterCells.get(startKey);
@@ -326,6 +382,9 @@ export class BoatSystem {
             bridgeSpans.length > 0 &&
             this.isBlockedByBridgeSpans(nbCell.x, nbCell.z, airDraft, bridgeSpans)
           ) {
+            continue;
+          }
+          if (nbCell && this.isInsideLighthouseZone(nbCell.x, nbCell.z, lighthouseZones)) {
             continue;
           }
           visited.add(nb);
@@ -386,6 +445,14 @@ export class BoatSystem {
     return docks;
   }
 
+  private cachedBoatEnvKey = '';
+  private cachedBridgeSpansKey = '';
+  private cachedBridgeSpans: BridgeClearanceSpan[] = [];
+  private cachedLighthouseZones: Array<{ x: number; z: number; r: number }> = [];
+  private cachedBridgeObstacles: Array<{ x: number; z: number; r: number }> = [];
+  private cachedDockInfos: PierDockInfo[] = [];
+  private readonly stuckTimers = new Map<string, number>();
+
   public tick(
     dt: number,
     tickCount: number,
@@ -404,38 +471,99 @@ export class BoatSystem {
       return;
     }
 
-    const bridgeSpans = this.collectBridgeSpans(roads, terrain, tideOffset);
+    const tideBucket = Math.round(tideOffset * 20);
+    const spanKey = `${roads?.version ?? -1}_${terrain.version}_${tideBucket}`;
+    if (spanKey !== this.cachedBridgeSpansKey) {
+      this.cachedBridgeSpansKey = spanKey;
+      this.cachedBridgeSpans = this.collectBridgeSpans(roads, terrain, tideOffset);
+      // Clear stale detour paths on boats that were previously blocked by a low bridge
+      for (const boat of this.boats.values()) {
+        if (boat.blockedByBridge) {
+          boat.pathKeys = [];
+          boat.blockedByBridge = false;
+        }
+      }
+    }
+    const bridgeSpans = this.cachedBridgeSpans;
 
-    // Collect bridge pylon leg coordinates so boats navigate cleanly beneath spans without grazing piers
-    const bridgeObstacles: Array<{ x: number; z: number; r: number }> = [];
-    if (roads) {
-      for (const seg of roads.segments.values()) {
-        const isAutoBridgeCandidate =
-          (seg.type === 'road_2lane' || seg.type === 'road_4lane') && seg.length >= 34;
-        if (seg.type !== 'road_bridge' && !isAutoBridgeCandidate) continue;
-        const curve = roads.getSegmentCurve(seg);
-        if (isAutoBridgeCandidate) {
+    const envKey = `${roads?.version ?? -1}_${services?.version ?? -1}_${terrain.version}`;
+    if (envKey !== this.cachedBoatEnvKey) {
+      this.cachedBoatEnvKey = envKey;
+      const lhZones: Array<{ x: number; z: number; r: number }> = [];
+      if (services) {
+        for (const s of services.buildings.values()) {
+          if (s.type === 'lighthouse') {
+            lhZones.push({ x: s.x, z: s.z, r: 19.0 });
+          }
+        }
+      }
+      this.cachedLighthouseZones = lhZones;
+
+      const bObs: Array<{ x: number; z: number; r: number }> = [...lhZones];
+      if (roads) {
+        for (const seg of roads.segments.values()) {
+          if (seg.type === 'road_tunnel' || seg.type === 'road_mountain_tunnel') continue;
+          const curve = roads.getSegmentCurve(seg);
           let waterHits = 0;
           for (let s = 1; s <= 5; s++) {
             const sp = evalQuadBezier(curve.p0, curve.p1, curve.p2, s / 6);
             if (terrain.getHeightAt(sp.x, sp.z) < terrain.waterLevel + 0.25) waterHits += 1;
           }
-          if (waterHits < 1) continue;
-        }
-        const towerTs = seg.length >= 65 ? [0.32, 0.68] : seg.length >= 24 ? [0.5] : [];
-        const halfW = ROAD_SPECS[seg.type].totalWidth * 0.5 - 0.1;
-        for (const tt of towerTs) {
-          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
-          const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
-          const rx = -tan.z;
-          const rz = tan.x;
-          bridgeObstacles.push({ x: pt.x - rx * halfW, z: pt.z - rz * halfW, r: 4.5 });
-          bridgeObstacles.push({ x: pt.x + rx * halfW, z: pt.z + rz * halfW, r: 4.5 });
+          if (waterHits < 1 && seg.type !== 'road_bridge') continue;
+
+          const segStyle = seg.bridgeStyle ?? 'cable_stayed';
+          const noMidWaterPier =
+            segStyle === 'arch' || segStyle === 'tied_arch' || segStyle === 'bascule';
+          const clearMainSpan =
+            segStyle === 'suspension' ||
+            segStyle === 'cable_stayed' ||
+            segStyle === 'extradosed' ||
+            segStyle === 'cantilever';
+          if (!noMidWaterPier) {
+            const pierCount = Math.max(1, Math.floor(seg.length / 24));
+            for (let i = 1; i < pierCount; i++) {
+              const tt = i / pierCount;
+              if (clearMainSpan && tt >= 0.2 && tt <= 0.8) continue;
+              const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+              if (terrain.getHeightAt(pt.x, pt.z) < terrain.waterLevel + 0.15) {
+                bObs.push({ x: pt.x, z: pt.z, r: 1.1 });
+              }
+            }
+          }
+
+          const isTowerBridge =
+            seg.type === 'road_bridge' ||
+            ((seg.type === 'road_2lane' || seg.type === 'road_4lane') && seg.length >= 34);
+          if (!isTowerBridge) continue;
+
+          const style = seg.bridgeStyle ?? 'cable_stayed';
+          const towerTs =
+            style === 'suspension'
+              ? [0.26, 0.74]
+              : style === 'cantilever' || style === 'extradosed' || style === 'bascule'
+                ? [0.28, 0.72]
+                : seg.length >= 65
+                  ? [0.32, 0.68]
+                  : seg.length >= 24
+                    ? [0.5]
+                    : [];
+          const halfW = ROAD_SPECS[seg.type].totalWidth * 0.5 - 0.1;
+          for (const tt of towerTs) {
+            const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+            const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
+            const rx = -tan.z;
+            const rz = tan.x;
+            bObs.push({ x: pt.x - rx * halfW, z: pt.z - rz * halfW, r: 2.2 });
+            bObs.push({ x: pt.x + rx * halfW, z: pt.z + rz * halfW, r: 2.2 });
+          }
         }
       }
+      this.cachedBridgeObstacles = bObs;
+      this.cachedDockInfos = this.collectDockInfos(services);
     }
-
-    const dockInfos = this.collectDockInfos(services);
+    const lighthouseZones = this.cachedLighthouseZones;
+    const bridgeObstacles = this.cachedBridgeObstacles;
+    const dockInfos = this.cachedDockInfos;
 
     // Accumulate waiting commuters at each active pier
     if (dockInfos.length > 0 && tickCount % 8 === 0) {
@@ -471,13 +599,13 @@ export class BoatSystem {
       }
     }
 
-    if (tickCount % 5 === 0) {
+        if (tickCount % 5 === 0) {
       if (dockInfos.length > 0 && activePierFerries < targetFerries && this.boats.size < targetBoats + 2) {
         this.spawnPierFerry(dockInfos, population, terrain);
       } else if (activeCruises < targetCruises && this.boats.size < targetBoats + 1) {
-        this.spawnCruiseShip(terrain);
+        this.spawnCruiseShip(terrain, lighthouseZones);
       } else if (this.boats.size < targetBoats) {
-        this.spawnBoat(terrain, population, dockInfos.length === 0);
+        this.spawnBoat(terrain, population, dockInfos.length === 0, lighthouseZones);
       }
     }
 
@@ -485,6 +613,7 @@ export class BoatSystem {
       let drop = this.boats.size - (targetBoats + 4);
       for (const [id, b] of this.boats) {
         if (drop <= 0) break;
+        if (b.rescueId) continue;
         if (b.kind === 'ferry' && b.targetPierId !== null && dockInfos.length > 0) continue;
         this.boats.delete(id);
         drop -= 1;
@@ -495,6 +624,7 @@ export class BoatSystem {
     for (const d of dockInfos) dockByPierId.set(d.pierId, d);
 
     for (const [id, b] of this.boats) {
+      if (b.rescueId) continue;
       b.prevX = b.x;
       b.prevZ = b.z;
       b.prevAngle = b.angle;
@@ -511,6 +641,7 @@ export class BoatSystem {
             dockInfos,
             dockByPierId.get(b.targetPierId ?? ''),
             bridgeSpans,
+            lighthouseZones,
           );
         }
         continue;
@@ -518,7 +649,7 @@ export class BoatSystem {
 
       if (b.kind === 'ferry' && dockInfos.length > 0) {
         if (!b.targetPierId || !dockByPierId.has(b.targetPierId)) {
-          this.assignNextPierTarget(b, dockInfos, undefined, bridgeSpans);
+          this.assignNextPierTarget(b, dockInfos, undefined, bridgeSpans, lighthouseZones);
         }
       } else if (b.targetPierId !== null && dockInfos.length === 0) {
         b.originPierId = null;
@@ -568,7 +699,11 @@ export class BoatSystem {
         if (b.pathKeys.length > 0) {
           const nextKey = b.pathKeys.shift()!;
           const cand = this.waterCells.get(nextKey) ?? null;
-          if (cand && !this.isBlockedByBridgeSpans(cand.x, cand.z, b.airDraft, bridgeSpans)) {
+          if (
+            cand &&
+            !this.isBlockedByBridgeSpans(cand.x, cand.z, b.airDraft, bridgeSpans) &&
+            !this.isInsideLighthouseZone(cand.x, cand.z, lighthouseZones)
+          ) {
             nextCell = cand;
           } else {
             b.pathKeys = [];
@@ -576,7 +711,8 @@ export class BoatSystem {
         }
         if (!nextCell) {
           nextCell =
-            this.pickNextCell(b, bridgeSpans) ?? this.findNearestWaterCell(b.x, b.z, 28);
+            this.pickNextCell(b, bridgeSpans, lighthouseZones) ??
+            this.findNearestWaterCell(b.x, b.z, 28);
         }
         if (!nextCell) {
           this.boats.delete(id);
@@ -597,83 +733,184 @@ export class BoatSystem {
       const desiredAngle = Math.atan2(b.targetX - b.x, b.targetZ - b.z);
       let avoidTurn = 0;
       let speedScale = 1.0;
+      let sepX = 0;
+      let sepZ = 0;
 
-      // Boat-to-boat collision avoidance
-      const selfRadius = b.kind === 'cruise_ship' ? 5.6 : b.kind === 'cargo_ship' ? 4.4 : 2.8;
+      // Boat-to-boat collision avoidance (sized to beam + safe passing clearance so boats can pass in narrow channels)
+      const getBoatRadius = (kind: Boat['kind']): number =>
+        kind === 'cruise_ship' ? 4.5 : kind === 'cargo_ship' ? 3.6 : kind === 'ferry' ? 2.7 : 2.0;
+      const selfRadius = getBoatRadius(b.kind);
       const fwdX = Math.sin(b.angle);
       const fwdZ = Math.cos(b.angle);
       const rightX = -fwdZ;
       const rightZ = fwdX;
       for (const other of this.boats.values()) {
         if (other.id === b.id) continue;
-        const otherRadius = other.kind === 'cruise_ship' ? 5.6 : other.kind === 'cargo_ship' ? 4.4 : 2.8;
-        const minSep = selfRadius + otherRadius + 1.8;
+        const otherRadius = getBoatRadius(other.kind);
+        const minSep = selfRadius + otherRadius + 0.9;
         const ox = other.x - b.x;
         const oz = other.z - b.z;
         const dist = Math.hypot(ox, oz);
-        if (dist > minSep + 6.5 || dist < 1e-3) continue;
+        if (dist > minSep + 7.0) continue;
 
-        const fwdDot = ox * fwdX + oz * fwdZ;
-        if (fwdDot > -1.0) {
-          const latDot = ox * rightX + oz * rightZ;
-          const urgency = Math.max(0, 1 - dist / (minSep + 6.0));
-          // Steer cleanly away from oncoming/ahead vessel
-          avoidTurn += (latDot >= 0 ? -1.4 : 1.4) * urgency;
-          if (dist < minSep && fwdDot > 0) {
-            speedScale = Math.min(speedScale, 0.25);
+        // Gentle quadratic separation push ONLY when hulls are actually encroaching (smooth zero-derivative boundary = no bouncing!)
+        if (dist < minSep * 0.92) {
+          const u = (minSep * 0.92 - dist) / (minSep * 0.92);
+          const pushMag = u * u * 1.8;
+          if (dist > 1e-3) {
+            sepX -= (ox / dist) * pushMag;
+            sepZ -= (oz / dist) * pushMag;
           } else {
-            speedScale = Math.min(speedScale, 0.65);
+            const tieAng = b.id > other.id ? 0.7 : -2.4;
+            sepX += Math.sin(tieAng) * 1.2;
+            sepZ += Math.cos(tieAng) * 1.2;
+          }
+        }
+
+        if (dist < 1e-3) continue;
+        const fwdDot = ox * fwdX + oz * fwdZ;
+        if (fwdDot > -0.5 || dist < minSep) {
+          const latDot = ox * rightX + oz * rightZ;
+          const urgency = Math.max(0, 1 - dist / (minSep + 6.5));
+          // Hysteresis-free maritime starboard steering: always steer right (-1) unless clearly on port side (latDot < -1.4)
+          const steerDir = latDot < -1.4 ? 1.0 : -1.15;
+          avoidTurn += steerDir * urgency * 1.25;
+          // Smooth one-sided yield to crossing vessel ahead
+          const otherAhead = fwdDot > 0.8 && Math.abs(latDot) < minSep * 0.8;
+          if (otherAhead && dist < minSep * 1.2 && (other.state === 'boarding' || b.id > other.id)) {
+            speedScale = Math.min(speedScale, 0.15);
+          } else if (dist < minSep && fwdDot > 0) {
+            speedScale = Math.min(speedScale, 0.5);
+          } else {
+            speedScale = Math.min(speedScale, 0.82);
           }
         }
       }
 
-      // Bridge pylon leg avoidance
+      // Bridge pylon leg, centerline pier & lighthouse safety-zone avoidance
       for (let i = 0; i < bridgeObstacles.length; i++) {
         const obs = bridgeObstacles[i];
         const ox = obs.x - b.x;
         const oz = obs.z - b.z;
         const dist = Math.hypot(ox, oz);
-        const safeR = selfRadius + obs.r;
-        if (dist < safeR + 5.0 && dist > 1e-3) {
+        const safeR = Math.min(2.2, selfRadius * 0.5) + obs.r;
+        const detectR = safeR + 6.0;
+        if (dist < detectR && dist > 1e-3) {
           const fwdDot = ox * fwdX + oz * fwdZ;
-          if (fwdDot > -0.5) {
+          if (fwdDot > -1.0 || dist < safeR) {
             const latDot = ox * rightX + oz * rightZ;
-            const urgency = Math.max(0, 1 - dist / (safeR + 5.0));
-            avoidTurn += (latDot >= 0 ? -1.6 : 1.6) * urgency;
+            const urgency = Math.max(0, 1 - dist / detectR);
+            // Smooth starboard bias avoids left-right chatter when head-on to a pier
+            const steerDir = latDot < -0.9 ? 1.0 : -1.0;
+            avoidTurn += steerDir * (dist < safeR ? 1.5 : 0.95) * urgency;
           }
         }
       }
 
-      const diff = wrapAngleDiff(desiredAngle, b.angle) + avoidTurn * 0.6;
-      const maxTurn = 1.9 * dt;
+      // Clamp total avoidance turn & apply realistic smooth marine rudder inertia (eliminates heading jitter!)
+      const clampedAvoid = Math.max(-1.35, Math.min(1.35, avoidTurn));
+      const diff = wrapAngleDiff(desiredAngle, b.angle) + clampedAvoid * 0.7;
+      const maxTurn = 1.45 * dt;
       b.angle += Math.max(-maxTurn, Math.min(maxTurn, diff));
-      const baseSpd = b.state === 'docking' ? Math.max(2.6, b.cruiseSpeed * 0.72) : b.cruiseSpeed;
-      b.speed = baseSpd * speedScale;
 
-      const nextX = b.x + Math.sin(b.angle) * b.speed * dt;
-      const nextZ = b.z + Math.cos(b.angle) * b.speed * dt;
+      // Smooth acceleration / deceleration instead of instant speed snaps
+      const baseSpd = b.state === 'docking' ? Math.max(2.4, b.cruiseSpeed * 0.72) : b.cruiseSpeed;
+      const targetSpeed = baseSpd * speedScale;
+      const speedDelta = targetSpeed - b.speed;
+      b.speed += Math.max(-3.2 * dt, Math.min(2.2 * dt, speedDelta));
+
+      let nextX = b.x + (Math.sin(b.angle) * b.speed + sepX) * dt;
+      let nextZ = b.z + (Math.cos(b.angle) * b.speed + sepZ) * dt;
       const lowBridgeBlocked = this.isBlockedByBridgeSpans(
         nextX,
         nextZ,
-        b.airDraft,
+        b.airDraft + 0.25,
         bridgeSpans,
       );
+      const lighthouseBlocked = this.isInsideLighthouseZone(nextX, nextZ, lighthouseZones, selfRadius * 0.6);
+
+      // Softly nudge tangentially around bridge piers (blended 35% per tick so hulls never bounce/jitter)
+      for (let i = 0; i < bridgeObstacles.length; i++) {
+        const obs = bridgeObstacles[i];
+        if (obs.r > 10) continue; // Lighthouses handled by lighthouseBlocked
+        const minR = Math.min(1.6, selfRadius * 0.38) + obs.r;
+        const dx = nextX - obs.x;
+        const dz = nextZ - obs.z;
+        const nxtD = Math.hypot(dx, dz);
+        if (nxtD < minR && nxtD > 1e-3) {
+          const push = (minR - nxtD) * 0.35;
+          nextX += (dx / nxtD) * push;
+          nextZ += (dz / nxtD) * push;
+        }
+      }
+
+      const liveSeaY = terrain.waterLevel + tideOffset;
+      const hullDraft =
+        b.state === 'docking'
+          ? 0.1
+          : b.kind === 'cruise_ship'
+            ? 0.28
+            : b.kind === 'cargo_ship'
+              ? 0.22
+              : 0.12;
+      const curGroundY = terrain.getHeightAt(b.x, b.z);
+      const nextGroundY = terrain.getHeightAt(nextX, nextZ);
+      const waterDeepEnough =
+        nextGroundY < liveSeaY - hullDraft ||
+        (curGroundY >= liveSeaY - hullDraft && nextGroundY < curGroundY - 0.005);
+
       b.blockedByBridge = lowBridgeBlocked;
-      // Keep hull strictly in water and clear of too-low bridges
-      if (lowBridgeBlocked) {
-        b.angle += Math.PI * 0.85 * dt;
-        b.speed = Math.max(0.5, b.speed * 0.45);
+      let movedDist = 0;
+      // Keep hull strictly in water (accounting for live tide), clear of low bridges and lighthouses
+      if (lowBridgeBlocked || lighthouseBlocked) {
+        b.speed = Math.max(0.4, b.speed * 0.82);
         b.pathKeys = [];
-        const alt = this.pickNextCell(b, bridgeSpans);
+        const alt = this.pickNextCell(b, bridgeSpans, lighthouseZones);
         if (alt) {
           b.targetX = alt.x;
           b.targetZ = alt.z;
         }
-      } else if (terrain.getHeightAt(nextX, nextZ) < terrain.waterLevel - 0.12) {
+      } else if (waterDeepEnough) {
+        movedDist = Math.hypot(nextX - b.x, nextZ - b.z);
         b.x = nextX;
         b.z = nextZ;
       } else {
-        b.angle += Math.PI * 0.35 * dt;
+        // Smoothly steer toward deeper water without sudden snaps
+        const deepCell = this.findNearestWaterCell(b.x, b.z, 26);
+        if (deepCell && Math.hypot(deepCell.x - b.x, deepCell.z - b.z) > 2.5) {
+          b.targetX = deepCell.x;
+          b.targetZ = deepCell.z;
+        }
+      }
+
+      // Anti-stuck recovery: if a boat makes almost no progress for > 2.2s, smoothly re-target open deep water
+      if (movedDist < 0.3 * dt) {
+        const stuck = (this.stuckTimers.get(id) ?? 0) + dt;
+        this.stuckTimers.set(id, stuck);
+        if (stuck >= 2.2) {
+          this.stuckTimers.set(id, 0);
+          b.pathKeys = [];
+          let escapeCell: WaterCell | null = null;
+          let bestDist = Infinity;
+          const searchPool = this.openWaterKeys.length > 0 ? this.openWaterKeys : this.allCellKeys;
+          for (let k = 0; k < searchPool.length; k++) {
+            const c = this.waterCells.get(searchPool[k]);
+            if (!c) continue;
+            const d = Math.hypot(c.x - b.x, c.z - b.z);
+            if (d < 10 || d >= bestDist) continue;
+            if (terrain.getHeightAt(c.x, c.z) >= liveSeaY - 0.4) continue;
+            if (this.isBlockedByBridgeSpans(c.x, c.z, b.airDraft + 0.25, bridgeSpans)) continue;
+            if (this.isInsideLighthouseZone(c.x, c.z, lighthouseZones, selfRadius)) continue;
+            bestDist = d;
+            escapeCell = c;
+          }
+          if (escapeCell) {
+            b.targetX = escapeCell.x;
+            b.targetZ = escapeCell.z;
+          }
+        }
+      } else {
+        this.stuckTimers.delete(id);
       }
     }
   }
@@ -683,6 +920,7 @@ export class BoatSystem {
     dockInfos: PierDockInfo[],
     departedDock?: PierDockInfo,
     bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }> = [],
   ): void {
     b.pathKeys = [];
     if (dockInfos.length === 0) {
@@ -739,7 +977,13 @@ export class BoatSystem {
     if (bestPath) {
       b.pathKeys = bestPath;
     } else {
-      const path = this.findCellPath(b.currentCellKey, chosen.dockCell.key, b.airDraft, bridgeSpans);
+      const path = this.findCellPath(
+        b.currentCellKey,
+        chosen.dockCell.key,
+        b.airDraft,
+        bridgeSpans,
+        lighthouseZones,
+      );
       if (path && path.length > 0) {
         b.pathKeys = path;
       }
@@ -808,13 +1052,35 @@ export class BoatSystem {
     this.boats.set(id, boat);
   }
 
-  private spawnCruiseShip(terrain: TerrainData): void {
+  private isInsideLighthouseZone(
+    x: number,
+    z: number,
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }>,
+    extraPad = 0,
+  ): boolean {
+    for (let i = 0; i < lighthouseZones.length; i++) {
+      const lh = lighthouseZones[i];
+      const r = lh.r + extraPad;
+      const dx = x - lh.x;
+      const dz = z - lh.z;
+      if (dx * dx + dz * dz < r * r) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private spawnCruiseShip(
+    terrain: TerrainData,
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }> = [],
+  ): void {
     const pool = this.openWaterKeys.length > 0 ? this.openWaterKeys : this.allCellKeys;
     if (pool.length === 0) return;
 
     const startKey = pool[Math.floor(this.rand() * pool.length)];
     const startCell = this.waterCells.get(startKey);
     if (!startCell || startCell.neighbors.length === 0) return;
+    if (this.isInsideLighthouseZone(startCell.x, startCell.z, lighthouseZones, 4)) return;
 
     for (const existing of this.boats.values()) {
       if (Math.hypot(existing.x - startCell.x, existing.z - startCell.z) < 22) {
@@ -865,9 +1131,17 @@ export class BoatSystem {
     });
   }
 
-  private spawnBoat(terrain: TerrainData, population = 0, allowRandomFerry = true): void {
+  private spawnBoat(
+    terrain: TerrainData,
+    population = 0,
+    allowRandomFerry = true,
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }> = [],
+  ): void {
     const startKey = this.allCellKeys[Math.floor(this.rand() * this.allCellKeys.length)];
     const startCell = this.waterCells.get(startKey);
+    if (startCell && this.isInsideLighthouseZone(startCell.x, startCell.z, lighthouseZones, 2)) {
+      return;
+    }
     if (!startCell || startCell.neighbors.length === 0) return;
 
     for (const existing of this.boats.values()) {
@@ -941,6 +1215,7 @@ export class BoatSystem {
   private pickNextCell(
     boat: Boat,
     bridgeSpans: ReadonlyArray<BridgeClearanceSpan> = [],
+    lighthouseZones: ReadonlyArray<{ x: number; z: number; r: number }> = [],
   ): WaterCell | null {
     const curr = this.waterCells.get(boat.currentCellKey);
     if (!curr || curr.neighbors.length === 0) return null;
@@ -958,6 +1233,9 @@ export class BoatSystem {
         bridgeSpans.length > 0 &&
         this.isBlockedByBridgeSpans(cand.x, cand.z, boat.airDraft, bridgeSpans)
       ) {
+        continue;
+      }
+      if (this.isInsideLighthouseZone(cand.x, cand.z, lighthouseZones)) {
         continue;
       }
       if (

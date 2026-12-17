@@ -294,8 +294,11 @@ describe('Underground road tunnels, traffic stability, shops, and road grading',
     }
     expect(world.traffic.vehicles.size).toBeGreaterThan(0);
 
-    // 1. Track active vehicles past age > 200s on single segment
-    const trackedIds = Array.from(world.traffic.vehicles.keys());
+    // 1. Track active circulating vehicles past age > 200s on single segment
+    const trackedIds = Array.from(world.traffic.vehicles.values())
+      .filter((v) => !v.activity && !v.commutePeriod)
+      .map((v) => v.id);
+    expect(trackedIds.length).toBeGreaterThan(0);
     for (let i = 0; i < 550; i++) {
       world.step(0.1); // 550 * 0.4s = 220 simulated seconds
     }

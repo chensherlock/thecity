@@ -4,8 +4,10 @@ import {
   CheckCircle2,
   Coins,
   Compass,
+  Flame,
   FolderOpen,
   Globe,
+  Layers,
   Loader2,
   MapPin,
   Maximize2,
@@ -14,6 +16,7 @@ import {
   Search,
   Shuffle,
   Sparkles,
+  Sun,
   Trees,
   Waves,
   X,
@@ -104,11 +107,21 @@ function renderTerrainIcon(id: TerrainPreset) {
       return <Compass className="h-4 w-4 text-cyan-300" />;
     case 'hills':
       return <Mountain className="h-4 w-4 text-amber-300" />;
+    case 'plateau':
+      return <Layers className="h-4 w-4 text-lime-300" />;
+    case 'desert':
+      return <Sun className="h-4 w-4 text-yellow-300" />;
+    case 'volcano':
+      return <Flame className="h-4 w-4 text-orange-400" />;
+    case 'canyon':
+      return <Mountain className="h-4 w-4 text-rose-300" />;
   }
 }
 
 export function StartMenuModal() {
   const startMenuOpen = useHudStore((s) => s.startMenuOpen);
+  const canReturnToCity = useHudStore((s) => s.previousCityBackup !== null);
+  const cancelStartMenu = useHudStore((s) => s.cancelStartMenu);
   const snapshot = useHudStore((s) => s.snapshot);
   const previewMapConfig = useHudStore((s) => s.previewMapConfig);
   const startNewCity = useHudStore((s) => s.startNewCity);
@@ -475,13 +488,26 @@ export function StartMenuModal() {
             </button>
           </div>
 
-          <div className="hidden rounded-xl border border-stone-700 bg-stone-800/80 px-2.5 py-1 text-right text-[11px] text-stone-300 sm:block">
-            <div className="text-[10px] text-stone-400">目前預覽 · 地貌</div>
-            <div className="font-semibold text-amber-200">
-              {tabMode === 'procedural'
-                ? `${activeTerrainLabel} · ${BIOME_LABELS[proceduralBiome]} · ${mapSize}m`
-                : `${selectedRealCity.cityName} · ${BIOME_LABELS[realBiome]} · ${mapSize}m`}
+          <div className="flex items-center gap-2">
+            <div className="hidden rounded-xl border border-stone-700 bg-stone-800/80 px-2.5 py-1 text-right text-[11px] text-stone-300 sm:block">
+              <div className="text-[10px] text-stone-400">目前預覽 · 地貌</div>
+              <div className="font-semibold text-amber-200">
+                {tabMode === 'procedural'
+                  ? `${activeTerrainLabel} · ${BIOME_LABELS[proceduralBiome]} · ${mapSize}m`
+                  : `${selectedRealCity.cityName} · ${BIOME_LABELS[realBiome]} · ${mapSize}m`}
+              </div>
             </div>
+            {canReturnToCity && (
+              <button
+                type="button"
+                onClick={cancelStartMenu}
+                title="返回目前城市"
+                aria-label="返回目前城市"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-stone-700 bg-stone-800/80 text-stone-300 transition hover:bg-stone-700 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -966,14 +992,26 @@ export function StartMenuModal() {
 
         {/* Pinned Bottom Actions */}
         <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-stone-700/70 pt-3">
-          <button
-            type="button"
-            onClick={toggleSaveModal}
-            className="flex items-center gap-1.5 rounded-xl border border-stone-600/80 bg-stone-800/90 px-3.5 py-2 text-xs font-semibold text-stone-200 transition hover:bg-stone-700 hover:text-white"
-          >
-            <FolderOpen className="h-4 w-4 text-sky-300" />
-            <span>讀取存檔</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleSaveModal}
+              className="flex items-center gap-1.5 rounded-xl border border-stone-600/80 bg-stone-800/90 px-3.5 py-2 text-xs font-semibold text-stone-200 transition hover:bg-stone-700 hover:text-white"
+            >
+              <FolderOpen className="h-4 w-4 text-sky-300" />
+              <span>讀取存檔</span>
+            </button>
+
+            {canReturnToCity && (
+              <button
+                type="button"
+                onClick={cancelStartMenu}
+                className="flex items-center gap-1.5 rounded-xl border border-stone-600/80 bg-stone-800/90 px-3.5 py-2 text-xs font-semibold text-stone-200 transition hover:bg-stone-700 hover:text-white"
+              >
+                <span>返回目前城市</span>
+              </button>
+            )}
+          </div>
 
           <div className="flex items-center gap-2">
             {tabMode === 'realworld' && (

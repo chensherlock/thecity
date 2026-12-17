@@ -24,7 +24,7 @@ import {
   isTunnelRoadType,
 } from '../sim/road/RoadElevation';
 import type { RoadGraph } from '../sim/road/RoadGraph';
-import { ROAD_SPECS, type RoadSegment, type RoadType, type Vec2 } from '../sim/road/RoadTypes';
+import { ROAD_SPECS, type BridgeStyle, type RoadSegment, type RoadType, type Vec2 } from '../sim/road/RoadTypes';
 
 export function getRoadDeckY(x: number, z: number, terrain: TerrainData): number {
   return getGroundRoadDeckY(x, z, terrain);
@@ -268,6 +268,27 @@ interface JunctionArm {
  * Rebuilds procedural road ribbons, sidewalks, lane markings, bridge pillars,
  * and multi-way intersection polygons from the authoritative RoadGraph.
  */
+function createLampGroundPoolTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+  grad.addColorStop(0, 'rgba(255, 232, 168, 0.85)');
+  grad.addColorStop(0.4, 'rgba(255, 206, 118, 0.42)');
+  grad.addColorStop(0.75, 'rgba(255, 184, 86, 0.12)');
+  grad.addColorStop(1, 'rgba(255, 184, 86, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class RoadMeshBuilder {
   public readonly group = new THREE.Group();
   private builtVersion = -1;
@@ -375,6 +396,17 @@ export class RoadMeshBuilder {
     emissiveIntensity: 0,
     roughness: 0.3,
   });
+  private readonly lampPoolTex = createLampGroundPoolTexture();
+  private readonly lampPoolMat = new THREE.MeshBasicMaterial({
+    color: 0xffdf99,
+    map: this.lampPoolTex,
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+  });
 
   private readonly tunnelConcreteMat = new THREE.MeshStandardMaterial({
     color: 0x8d959e,
@@ -410,6 +442,11 @@ export class RoadMeshBuilder {
   private readonly cGrassBase = new THREE.Color(PALETTE.grassValley);
 
   private meshes: THREE.Object3D[] = [];
+  private basculeBridges: Array<{
+    segId: string;
+    leafA: THREE.Group;
+    leafB: THREE.Group;
+  }> = [];
   private currentSnow = 0;
   private readonly xrayGroup = new THREE.Group();
   private xrayKey = '';
@@ -420,7 +457,23 @@ export class RoadMeshBuilder {
   }
 
   public setNightFactor(nightFactor: number): void {
-    this.lampBulbMat.emissiveIntensity = nightFactor > 0.05 ? nightFactor * 2.2 : 0;
+    this.lampBulbMat.emissiveIntensity = nightFactor > 0.05 ? nightFactor * 2.5 : 0;
+    this.lampPoolMat.visible = nightFactor > 0.05;
+    this.lampPoolMat.opacity = nightFactor > 0.05 ? Math.min(0.72, nightFactor * 0.68) : 0;
+  }
+
+  public updateBasculeBridges(
+    basculeStates: ReadonlyMap<string, { openRatio: number }>,
+  ): void {
+    if (this.basculeBridges.length === 0) return;
+    const maxAngle = 0.84; // ~48 degrees upward swing for passing ships
+    for (const br of this.basculeBridges) {
+      const r = basculeStates.get(br.segId)?.openRatio ?? 0;
+      const smooth = r * r * (3 - 2 * r);
+      const ang = smooth * maxAngle;
+      br.leafA.rotation.x = -ang;
+      br.leafB.rotation.x = ang;
+    }
   }
 
   public setSnowAccumulation(snow: number): void {
@@ -468,6 +521,14 @@ export class RoadMeshBuilder {
       spanLength: number;
       anchors: Array<{ side: -1 | 1; tier: number; x: number; y: number; z: number }>;
     }> = [];
+    const styledBridges: Array<{
+      style: BridgeStyle;
+      seg: RoadSegment;
+      curve: { p0: Vec2; p1: Vec2; p2: Vec2 };
+      halfW: number;
+      basculeHingeA?: { x: number; y: number; z: number; t: number };
+      basculeHingeB?: { x: number; y: number; z: number; t: number };
+    }> = [];
     const tunnelPortals: Array<{
       x: number;
       y: number;
@@ -478,31 +539,74 @@ export class RoadMeshBuilder {
       aspHalfW: number;
     }> = [];
 
-    // Precompute junction setback radius per node (adaptive for 2-way straight vs curved joins)
+    // Precompute adaptive per-arm junction setbacks (accounts for acute-angle curb clearance)
     const nodeSetback = new Map<string, number>();
-    for (const [nodeId, node] of roads.nodes) {
+    const armSetback = new Map<string, number>();
+    for (const [nodeId] of roads.nodes) {
       const connected = roads.getConnectedSegments(nodeId);
       if (connected.length >= 2) {
         let maxHalf = 0;
-        for (const seg of connected) {
-          maxHalf = Math.max(maxHalf, ROAD_SPECS[seg.type].totalWidth * 0.5);
+        const armInfos = connected.map((seg) => {
+          const halfW = ROAD_SPECS[seg.type].totalWidth * 0.5;
+          maxHalf = Math.max(maxHalf, halfW);
+          const c = roads.getSegmentCurve(seg);
+          const atStart = seg.startNodeId === nodeId;
+          const tan = evalQuadBezierTangent(c.p0, c.p1, c.p2, atStart ? 0 : 1);
+          const dir = atStart ? { x: tan.x, z: tan.z } : { x: -tan.x, z: -tan.z };
+          return {
+            seg,
+            end: atStart ? ('start' as const) : ('end' as const),
+            halfW,
+            dir,
+            angle: Math.atan2(dir.z, dir.x),
+          };
+        });
+
+        if (armInfos.length === 2) {
+          const dot = armInfos[0].dir.x * armInfos[1].dir.x + armInfos[0].dir.z * armInfos[1].dir.z;
+          let setback: number;
+          if (dot < -0.96) {
+            setback = Math.max(1.8, Math.min(3.0, maxHalf * 0.45));
+          } else if (dot <= 0.15) {
+            setback = Math.max(2.6, Math.min(5.0, maxHalf * 0.85));
+          } else {
+            // Acute 2-way hairpin bend: pull back far enough so inner curbs don't cross
+            const bendAngle = Math.acos(Math.max(-1, Math.min(1, dot)));
+            const innerClear = maxHalf / Math.max(0.28, Math.tan(bendAngle * 0.5));
+            setback = Math.max(maxHalf * 0.9, Math.min(maxHalf * 2.2, innerClear + 0.6));
+          }
+          nodeSetback.set(nodeId, setback);
+          for (const info of armInfos) {
+            armSetback.set(`${info.seg.id}:${info.end}`, setback);
+          }
+        } else {
+          armInfos.sort((a, b) => a.angle - b.angle);
+          let maxArmSetback = maxHalf * 1.15;
+          for (let i = 0; i < armInfos.length; i++) {
+            const curr = armInfos[i];
+            const prev = armInfos[(i - 1 + armInfos.length) % armInfos.length];
+            const next = armInfos[(i + 1) % armInfos.length];
+            let s = maxHalf * 1.15;
+
+            for (const neighbor of [prev, next]) {
+              let gap =
+                neighbor === next
+                  ? neighbor.angle - curr.angle
+                  : curr.angle - neighbor.angle;
+              if (gap <= 0) gap += Math.PI * 2;
+              if (gap > 0.08 && gap < Math.PI * 0.82) {
+                const sinG = Math.sin(gap);
+                const cosG = Math.cos(gap);
+                const needed = (neighbor.halfW + curr.halfW * cosG) / Math.max(0.22, sinG) + 0.65;
+                s = Math.max(s, Math.min(maxHalf * 2.6, needed));
+              }
+            }
+
+            armSetback.set(`${curr.seg.id}:${curr.end}`, s);
+            maxArmSetback = Math.max(maxArmSetback, s);
+          }
+          nodeSetback.set(nodeId, Math.min(maxHalf * 1.6, maxArmSetback));
         }
-        let setback = maxHalf * 1.15;
-        if (connected.length === 2) {
-          const dirs = connected.map((seg) => {
-            const c = roads.getSegmentCurve(seg);
-            const atStart = seg.startNodeId === nodeId;
-            const tan = evalQuadBezierTangent(c.p0, c.p1, c.p2, atStart ? 0 : 1);
-            return atStart ? { x: tan.x, z: tan.z } : { x: -tan.x, z: -tan.z };
-          });
-          const dot = dirs[0].x * dirs[1].x + dirs[0].z * dirs[1].z;
-          const isNearlyStraight = dot < -0.96;
-          setback = isNearlyStraight
-            ? Math.max(1.8, Math.min(3.0, maxHalf * 0.45))
-            : Math.max(2.6, Math.min(5.0, maxHalf * 0.85));
-          void node;
-        }
-        nodeSetback.set(nodeId, setback);
       } else {
         nodeSetback.set(nodeId, 0);
       }
@@ -520,6 +624,7 @@ export class RoadMeshBuilder {
         roads,
         terrain,
         nodeSetback,
+        armSetback,
         armsByNode,
         sidewalkVerts,
         asphaltVerts,
@@ -533,6 +638,7 @@ export class RoadMeshBuilder {
         pillarPositions,
         lampPositions,
         bridgeTowers,
+        styledBridges,
         tunnelInteriorVerts,
         tunnelPortals,
       );
@@ -616,6 +722,9 @@ export class RoadMeshBuilder {
     if (bridgeTowers.length > 0) {
       this.buildCableStayedPylons(bridgeTowers);
     }
+    if (styledBridges.length > 0) {
+      this.buildStyledBridgeSuperstructures(styledBridges, roads, terrain);
+    }
 
     if (pillarPositions.length > 0) {
       const cap = new THREE.BoxGeometry(1.75, 0.14, 1.75);
@@ -638,10 +747,58 @@ export class RoadMeshBuilder {
     }
 
     if (lampPositions.length > 0) {
+      const hubNodes: Array<{ x: number; y: number; z: number; rSq: number }> = [];
+      for (const [nodeId, node] of roads.nodes) {
+        const arms = armsByNode.get(nodeId);
+        if (!arms || arms.length < 2) continue;
+        let maxHalf = 0;
+        for (const a of arms) maxHalf = Math.max(maxHalf, a.totalHalfW);
+        const hubY = getNodeDeckY(nodeId, roads, terrain);
+        const r = arms.length >= 3 ? maxHalf * 1.65 : maxHalf * 1.15;
+        hubNodes.push({ x: node.x, y: hubY, z: node.z, rSq: r * r });
+      }
+      const segChecks: Array<{
+        curve: { p0: Vec2; p1: Vec2; p2: Vec2 };
+        clearSq: number;
+        minX: number;
+        maxX: number;
+        minZ: number;
+        maxZ: number;
+        seg: RoadSegment;
+      }> = [];
+      for (const seg of roads.segments.values()) {
+        if (seg.type === 'metro_track' || isTunnelRoadType(seg.type)) continue;
+        const curve = roads.getSegmentCurve(seg);
+        const clear = ROAD_SPECS[seg.type].asphaltWidth * 0.5 + 0.42;
+        segChecks.push({
+          curve,
+          clearSq: clear * clear,
+          minX: Math.min(curve.p0.x, curve.p1.x, curve.p2.x) - clear,
+          maxX: Math.max(curve.p0.x, curve.p1.x, curve.p2.x) + clear,
+          minZ: Math.min(curve.p0.z, curve.p1.z, curve.p2.z) - clear,
+          maxZ: Math.max(curve.p0.z, curve.p1.z, curve.p2.z) + clear,
+          seg,
+        });
+      }
+
       const filteredLamps = lampPositions.filter((lp) => {
         for (const tw of bridgeTowers) {
           if (Math.hypot(lp.x - tw.x, lp.z - tw.z) < 4.5) {
             return false;
+          }
+        }
+        for (const hub of hubNodes) {
+          if (Math.abs(lp.y - hub.y) > 2.2) continue;
+          const dx = lp.x - hub.x;
+          const dz = lp.z - hub.z;
+          if (dx * dx + dz * dz < hub.rSq) return false;
+        }
+        for (const sc of segChecks) {
+          if (lp.x < sc.minX || lp.x > sc.maxX || lp.z < sc.minZ || lp.z > sc.maxZ) continue;
+          const hit = closestPointOnQuadBezier(sc.curve.p0, sc.curve.p1, sc.curve.p2, lp, 12);
+          if (hit.distSq < sc.clearSq) {
+            const segY = getSegmentSampleY(sc.seg, hit.t, hit.point, roads, terrain);
+            if (Math.abs(lp.y - segY) < 2.2) return false;
           }
         }
         return true;
@@ -664,9 +821,14 @@ export class RoadMeshBuilder {
       const bulbGeo = new THREE.SphereGeometry(0.17, 16, 12);
       bulbGeo.translate(0, 3.34, 0.82);
 
+      const poolGeo = new THREE.CircleGeometry(4.8, 16);
+      poolGeo.rotateX(-Math.PI / 2);
+
       const poles = new THREE.InstancedMesh(poleGeo, this.lampPoleMat, lampPositions.length);
       const bulbs = new THREE.InstancedMesh(bulbGeo, this.lampBulbMat, lampPositions.length);
-      poles.castShadow = true;
+      const pools = new THREE.InstancedMesh(poolGeo, this.lampPoolMat, lampPositions.length);
+      poles.castShadow = false;
+      pools.renderOrder = 1;
 
       const dummy = new THREE.Object3D();
       lampPositions.forEach((lp, idx) => {
@@ -676,9 +838,18 @@ export class RoadMeshBuilder {
         dummy.updateMatrix();
         poles.setMatrixAt(idx, dummy.matrix);
         bulbs.setMatrixAt(idx, dummy.matrix);
+
+        dummy.position.set(
+          lp.x + Math.sin(lp.angle) * 1.15,
+          lp.y + 0.06,
+          lp.z + Math.cos(lp.angle) * 1.15,
+        );
+        dummy.rotation.set(0, 0, 0);
+        dummy.updateMatrix();
+        pools.setMatrixAt(idx, dummy.matrix);
       });
-      this.group.add(poles, bulbs);
-      this.meshes.push(poles, bulbs);
+      this.group.add(poles, bulbs, pools);
+      this.meshes.push(poles, bulbs, pools);
     }
   }
 
@@ -713,6 +884,7 @@ export class RoadMeshBuilder {
     roads: RoadGraph,
     terrain: TerrainData,
     nodeSetback: Map<string, number>,
+    armSetback: Map<string, number>,
     armsByNode: Map<string, JunctionArm[]>,
     sidewalkVerts: number[],
     asphaltVerts: number[],
@@ -737,6 +909,14 @@ export class RoadMeshBuilder {
       spanLength: number;
       anchors: Array<{ side: -1 | 1; tier: number; x: number; y: number; z: number }>;
     }>,
+    styledBridges: Array<{
+      style: BridgeStyle;
+      seg: RoadSegment;
+      curve: { p0: Vec2; p1: Vec2; p2: Vec2 };
+      halfW: number;
+      basculeHingeA?: { x: number; y: number; z: number; t: number };
+      basculeHingeB?: { x: number; y: number; z: number; t: number };
+    }>,
     tunnelInteriorVerts: number[],
     tunnelPortals: Array<{
       x: number;
@@ -759,8 +939,15 @@ export class RoadMeshBuilder {
     const isTunnel = isTunnelRoadType(seg.type);
     const isMountainTunnel = seg.type === 'road_mountain_tunnel';
 
-    const startSetback = Math.min(seg.length * 0.34, nodeSetback.get(seg.startNodeId) ?? 0);
-    const endSetback = Math.min(seg.length * 0.34, nodeSetback.get(seg.endNodeId) ?? 0);
+    const rawStartSetback = armSetback.get(`${seg.id}:start`) ?? nodeSetback.get(seg.startNodeId) ?? 0;
+    const rawEndSetback = armSetback.get(`${seg.id}:end`) ?? nodeSetback.get(seg.endNodeId) ?? 0;
+    let startSetback = Math.min(seg.length * 0.44, rawStartSetback);
+    let endSetback = Math.min(seg.length * 0.44, rawEndSetback);
+    if (startSetback + endSetback > seg.length * 0.86 && startSetback + endSetback > 1e-4) {
+      const scale = (seg.length * 0.86) / (startSetback + endSetback);
+      startSetback *= scale;
+      endSetback *= scale;
+    }
 
     const tStart = seg.length > 1e-3 ? startSetback / seg.length : 0;
     const tEnd = seg.length > 1e-3 ? 1 - endSetback / seg.length : 1;
@@ -820,8 +1007,9 @@ export class RoadMeshBuilder {
         anyElevatedSpan = true;
       }
 
-      // Roadside cantilevered streetlamps (skip for metro tracks & tunnels)
-      if (!isMetro && !isTunnel && accumDist >= nextLampDist && i > 0 && i < steps) {
+      // Roadside cantilevered streetlamps (skip for metro tracks, tunnels, and bascule opening leaf zone)
+      const inBasculeLeafZone = seg.bridgeStyle === 'bascule' && t >= 0.22 && t <= 0.78;
+      if (!isMetro && !isTunnel && !inBasculeLeafZone && accumDist >= nextLampDist && i > 0 && i < steps) {
         nextLampDist = accumDist + 16;
         const lampOff = aspHalfW + 0.55;
         if (seg.type === 'road_4lane' || seg.type === 'road_elevated' || seg.type === 'road_bridge') {
@@ -849,9 +1037,23 @@ export class RoadMeshBuilder {
       }
 
       // Bridge / elevated / metro / ramp pier placement
-      const needsPier = !isTunnel && (groundH < terrain.waterLevel + 0.15 || y - groundH > 1.65);
+      // Clear-span low-pier styles (arch / tied_arch / suspension / cable_stayed / extradosed / cantilever)
+      // keep the central navigable waterway free of centerline piers so boats pass cleanly.
+      const segBridgeStyle: BridgeStyle = seg.bridgeStyle ?? 'cable_stayed';
+      const isNoMidWaterPierStyle =
+        segBridgeStyle === 'arch' || segBridgeStyle === 'tied_arch' || segBridgeStyle === 'bascule';
+      const isClearMainSpanStyle =
+        segBridgeStyle === 'suspension' ||
+        segBridgeStyle === 'cable_stayed' ||
+        segBridgeStyle === 'extradosed' ||
+        segBridgeStyle === 'cantilever';
+      const inWater = groundH < terrain.waterLevel + 0.15;
+      const skipForClearSpan =
+        inWater &&
+        (isNoMidWaterPierStyle || (isClearMainSpanStyle && t >= 0.2 && t <= 0.8));
+      const needsPier = !isTunnel && !skipForClearSpan && (inWater || y - groundH > 1.65);
       if (needsPier && accumDist >= nextPillarDist && i > 0 && i < steps) {
-        nextPillarDist = accumDist + (isLandmarkBridge ? 22 : isMetro || isElevated ? 16 : 14);
+        nextPillarDist = accumDist + (isLandmarkBridge || inWater ? 24 : isMetro || isElevated ? 16 : 14);
         const skipForLowerRoad =
           (isElevated || isMetro || isRamp) && this.hasGroundRoadNear(pt, roads, 6.5);
         if (!skipForLowerRoad) {
@@ -889,52 +1091,95 @@ export class RoadMeshBuilder {
     const hasAutoCableBridge =
       !isTunnel &&
       (seg.type === 'road_2lane' || seg.type === 'road_4lane') &&
-      seg.length >= 34 &&
+      seg.length >= 30 &&
       waterSamples >= 2;
-    if ((isLandmarkBridge && seg.length >= 24) || hasAutoCableBridge) {
-      const towerTs = seg.length >= 65 ? [0.32, 0.68] : [0.5];
-      const halfSpan = seg.length >= 65 ? seg.length * 0.24 : seg.length * 0.38;
+    const bridgeStyle: BridgeStyle = seg.bridgeStyle ?? 'cable_stayed';
+    const hasStyledBridge = (isLandmarkBridge && seg.length >= 24) || hasAutoCableBridge;
+    const hasBasculeOpening = hasStyledBridge && bridgeStyle === 'bascule' && frames.length >= 6;
+    let basculeIdxA = -1;
+    let basculeIdxB = -1;
+    if (hasBasculeOpening) {
+      const fCount = frames.length - 1;
+      const tSpan = Math.max(1e-4, tEnd - tStart);
+      // Keep bascule hinges well inside the flat central deck with static approach frames on both ends
+      const minMarginIdx = Math.min(Math.floor(fCount * 0.25), Math.max(2, Math.round(fCount * 0.16)));
+      const targetTA = Math.max(tStart + tSpan * 0.22, 0.30);
+      const targetTB = Math.min(tEnd - tSpan * 0.22, 0.70);
+      basculeIdxA = Math.max(minMarginIdx, Math.min(fCount - minMarginIdx - 2, Math.round(((targetTA - tStart) / tSpan) * fCount)));
+      basculeIdxB = Math.max(basculeIdxA + 2, Math.min(fCount - minMarginIdx, Math.round(((targetTB - tStart) / tSpan) * fCount)));
+    }
+    if (hasStyledBridge) {
       const halfW = totalHalfW - 0.45;
-      const cableSideX = halfW + 0.38;
-      const cableOffsets = [5.5, 10.5, 16.0, 22.0].filter((d) => d <= halfSpan);
-      for (const tt of towerTs) {
-        const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
-        const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
-        const ty = getSegmentSampleY(seg, tt, pt, roads, terrain);
-        const anchors: Array<{ side: -1 | 1; tier: number; x: number; y: number; z: number }> = [];
-        const segLen = Math.max(1, seg.length);
-        for (const dir of [-1, 1] as const) {
-          for (let c = 0; c < cableOffsets.length; c++) {
-            const rawT = tt + (cableOffsets[c] * dir) / segLen;
-            if (rawT < 0.06 || rawT > 0.94) continue;
-            const aPt = evalQuadBezier(curve.p0, curve.p1, curve.p2, rawT);
-            const aTan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, rawT);
-            const aRx = -aTan.z;
-            const aRz = aTan.x;
-            const aY = getSegmentSampleY(seg, rawT, aPt, roads, terrain);
-            for (const side of [-1, 1] as const) {
-              anchors.push({
-                side,
-                tier: c,
-                x: aPt.x + aRx * (side * cableSideX),
-                y: aY + 0.4,
-                z: aPt.z + aRz * (side * cableSideX),
-              });
+      if (
+        bridgeStyle === 'suspension' ||
+        bridgeStyle === 'arch' ||
+        bridgeStyle === 'tied_arch' ||
+        bridgeStyle === 'truss' ||
+        bridgeStyle === 'cantilever' ||
+        bridgeStyle === 'extradosed' ||
+        bridgeStyle === 'covered_timber' ||
+        bridgeStyle === 'bascule'
+      ) {
+        const fA = hasBasculeOpening ? frames[basculeIdxA] : undefined;
+        const fB = hasBasculeOpening ? frames[basculeIdxB] : undefined;
+        const tAExact = hasBasculeOpening ? tStart + (basculeIdxA / (frames.length - 1)) * (tEnd - tStart) : 0.28;
+        const tBExact = hasBasculeOpening ? tStart + (basculeIdxB / (frames.length - 1)) * (tEnd - tStart) : 0.72;
+        styledBridges.push({
+          style: bridgeStyle,
+          seg,
+          curve,
+          halfW,
+          ...(fA && fB
+            ? {
+                basculeHingeA: { x: fA.center.x, y: fA.y, z: fA.center.z, t: tAExact },
+                basculeHingeB: { x: fB.center.x, y: fB.y, z: fB.center.z, t: tBExact },
+              }
+            : {}),
+        });
+      } else if (bridgeStyle === 'cable_stayed') {
+        const towerTs = seg.length >= 65 ? [0.32, 0.68] : [0.5];
+        const halfSpan = seg.length >= 65 ? seg.length * 0.24 : seg.length * 0.38;
+        const cableSideX = halfW + 0.38;
+        const cableOffsets = [5.5, 10.5, 16.0, 22.0].filter((d) => d <= halfSpan);
+        for (const tt of towerTs) {
+          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+          const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
+          const ty = getSegmentSampleY(seg, tt, pt, roads, terrain);
+          const anchors: Array<{ side: -1 | 1; tier: number; x: number; y: number; z: number }> = [];
+          const segLen = Math.max(1, seg.length);
+          for (const dir of [-1, 1] as const) {
+            for (let c = 0; c < cableOffsets.length; c++) {
+              const rawT = tt + (cableOffsets[c] * dir) / segLen;
+              if (rawT < 0.06 || rawT > 0.94) continue;
+              const aPt = evalQuadBezier(curve.p0, curve.p1, curve.p2, rawT);
+              const aTan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, rawT);
+              const aRx = -aTan.z;
+              const aRz = aTan.x;
+              const aY = getSegmentSampleY(seg, rawT, aPt, roads, terrain);
+              for (const side of [-1, 1] as const) {
+                anchors.push({
+                  side,
+                  tier: c,
+                  x: aPt.x + aRx * (side * cableSideX),
+                  y: aY + 0.4,
+                  z: aPt.z + aRz * (side * cableSideX),
+                });
+              }
             }
           }
+          bridgeTowers.push({
+            x: pt.x,
+            y: ty,
+            z: pt.z,
+            tx: tan.x,
+            tz: tan.z,
+            rx: -tan.z,
+            rz: tan.x,
+            halfW,
+            spanLength: halfSpan,
+            anchors,
+          });
         }
-        bridgeTowers.push({
-          x: pt.x,
-          y: ty,
-          z: pt.z,
-          tx: tan.x,
-          tz: tan.z,
-          rx: -tan.z,
-          rz: tan.x,
-          halfW,
-          spanLength: halfSpan,
-          anchors,
-        });
       }
     }
 
@@ -1003,6 +1248,10 @@ export class RoadMeshBuilder {
     }
 
     for (let i = 0; i < frames.length - 1; i++) {
+      // Cut the static bridge mesh at the EXACT frame indices matching leafA/leafB hinges (zero seam gaps!)
+      if (hasBasculeOpening && i >= basculeIdxA && i < basculeIdxB) {
+        continue;
+      }
       const a = frames[i];
       const b = frames[i + 1];
 
@@ -1018,10 +1267,39 @@ export class RoadMeshBuilder {
           ? !inMountainBore
           : a.dist <= portalDist + 0.5 || b.dist >= trimmedLen - portalDist - 0.5);
       if (isOutsidePortal) {
-        pushQuadUp(sidewalkVerts, a.sideL, a.aspL, b.aspL, b.sideL);
-        pushQuadUp(sidewalkVerts, a.aspR, a.sideR, b.sideR, b.aspR);
-        pushSideWall(sidewalkVerts, a.sideL, b.sideL, -a.rx, -a.rz, wallDepth);
-        pushSideWall(sidewalkVerts, a.sideR, b.sideR, a.rx, a.rz, wallDepth);
+        const isEdgeInsideOtherRoad = (pA: THREE.Vector3, pB: THREE.Vector3): boolean => {
+          if (isElevated || isMetro || isTunnel) return false;
+          const mx = (pA.x + pB.x) * 0.5;
+          const mz = (pA.z + pB.z) * 0.5;
+          const my = (pA.y + pB.y) * 0.5;
+          for (const other of roads.segments.values()) {
+            if (other.id === seg.id) continue;
+            if (!isGroundRoadType(other.type)) continue;
+            const oSpec = ROAD_SPECS[other.type];
+            const oClear = oSpec.asphaltWidth * 0.5 + 0.15;
+            const oCurve = roads.getSegmentCurve(other);
+            const minX = Math.min(oCurve.p0.x, oCurve.p1.x, oCurve.p2.x) - oClear;
+            const maxX = Math.max(oCurve.p0.x, oCurve.p1.x, oCurve.p2.x) + oClear;
+            const minZ = Math.min(oCurve.p0.z, oCurve.p1.z, oCurve.p2.z) - oClear;
+            const maxZ = Math.max(oCurve.p0.z, oCurve.p1.z, oCurve.p2.z) + oClear;
+            if (mx < minX || mx > maxX || mz < minZ || mz > maxZ) continue;
+            const hit = closestPointOnQuadBezier(oCurve.p0, oCurve.p1, oCurve.p2, { x: mx, z: mz }, 10);
+            if (hit.distSq < oClear * oClear) {
+              const oY = getSegmentSampleY(other, hit.t, hit.point, roads, terrain);
+              if (Math.abs(my - oY) < 1.8) return true;
+            }
+          }
+          return false;
+        };
+
+        if (!isEdgeInsideOtherRoad(a.sideL, b.sideL)) {
+          pushQuadUp(sidewalkVerts, a.sideL, a.aspL, b.aspL, b.sideL);
+          pushSideWall(sidewalkVerts, a.sideL, b.sideL, -a.rx, -a.rz, wallDepth);
+        }
+        if (!isEdgeInsideOtherRoad(a.sideR, b.sideR)) {
+          pushQuadUp(sidewalkVerts, a.aspR, a.sideR, b.sideR, b.aspR);
+          pushSideWall(sidewalkVerts, a.sideR, b.sideR, a.rx, a.rz, wallDepth);
+        }
       }
 
       // Low graduated concrete curb wing walls on the flush surface approach (+Z outside portal)
@@ -1309,90 +1587,132 @@ export class RoadMeshBuilder {
         return geo;
       };
 
-      // Left & right concrete piers + chamfered portal wing walls meeting open-cut walls (+Z)
+      // Modern arched horseshoe civil-engineering tunnel portal
+      const archR = p.aspHalfW + 0.35;
+      const springY = 2.05;
+      const archSegs = 10;
+
+      // 1) Lower curved abutment piers + flared retaining wing-walls (+Z)
       for (const side of [-1, 1] as const) {
         concreteGeos.push(
           placeGeo(
-            new RoundedBoxGeometry(0.95, 4.0, 1.45, 2, 0.08),
-            side * (p.aspHalfW + 0.45),
-            1.95,
-            0,
+            new RoundedBoxGeometry(0.82, springY + 0.4, 2.2, 2, 0.08),
+            side * (archR + 0.35),
+            springY * 0.5,
+            -0.35,
           ),
         );
-        concreteGeos.push(
+        // Sloped & flared retaining wing wall blending into approach road
+        const wing = new RoundedBoxGeometry(0.42, 2.15, 3.2, 2, 0.06);
+        wing.rotateY(-side * 0.28);
+        wing.rotateX(0.18);
+        concreteGeos.push(placeGeo(wing, side * (archR + 0.85), 0.92, 1.95));
+
+        // Subtle chevron safety bumper strip at road level
+        accentGeos.push(
           placeGeo(
-            new RoundedBoxGeometry(0.46, 3.0, 2.2, 2, 0.06),
-            side * (p.aspHalfW + 0.52),
-            1.45,
-            1.5,
+            new RoundedBoxGeometry(0.18, 0.85, 0.22, 2, 0.03),
+            side * (p.aspHalfW + 0.14),
+            0.72,
+            0.76,
           ),
         );
       }
 
-      // Upper concrete lintel & top coping cap
+      // 2) Smooth segmented masonry/concrete horseshoe arch collar + recessed inner vault
+      for (let i = 0; i < archSegs; i++) {
+        const a0 = (i / archSegs) * Math.PI;
+        const a1 = ((i + 1) / archSegs) * Math.PI;
+        const am = (a0 + a1) * 0.5;
+        const segArc = (Math.PI / archSegs) * (archR + 0.45);
+        const ax = Math.cos(am) * (archR + 0.38);
+        const ay = springY + Math.sin(am) * (archR * 0.58 + 0.32);
+
+        const voussoir = new RoundedBoxGeometry(segArc + 0.22, 0.72, 2.35, 2, 0.07);
+        voussoir.rotateZ(am - Math.PI * 0.5);
+        concreteGeos.push(placeGeo(voussoir, ax, ay, -0.35));
+
+        // Subtle protruding outer decorative stone coping ring
+        const trim = new RoundedBoxGeometry(segArc + 0.18, 0.22, 0.32, 2, 0.04);
+        trim.rotateZ(am - Math.PI * 0.5);
+        concreteGeos.push(
+          placeGeo(
+            trim,
+            Math.cos(am) * (archR + 0.68),
+            springY + Math.sin(am) * (archR * 0.58 + 0.62),
+            0.75,
+          ),
+        );
+
+        // Dark curved interior tunnel vault matching the horseshoe arch
+        const vaultSeg = new THREE.BoxGeometry(segArc + 0.12, 0.26, 4.2);
+        vaultSeg.rotateZ(am - Math.PI * 0.5);
+        interiorGeos.push(
+          placeGeo(
+            vaultSeg,
+            Math.cos(am) * (archR - 0.02),
+            springY + Math.sin(am) * (archR * 0.58 - 0.02),
+            -2.1,
+          ),
+        );
+      }
+
+      // 3) Clean architectural headwall parapet above arch crown + sleek overhead gantry sign
+      const crownY = springY + archR * 0.58 + 0.55;
       concreteGeos.push(
         placeGeo(
-          new RoundedBoxGeometry(p.halfW * 2 + 0.8, 1.25, 1.55, 2, 0.1),
+          new RoundedBoxGeometry(archR * 2 + 1.5, 0.58, 1.85, 2, 0.08),
           0,
-          3.95,
-          0,
+          crownY + 0.12,
+          -0.25,
         ),
       );
-      concreteGeos.push(
-        placeGeo(
-          new RoundedBoxGeometry(p.halfW * 2 + 1.15, 0.34, 1.75, 2, 0.08),
-          0,
-          4.68,
-          0,
-        ),
-      );
-
-      // Closed smooth earth dome embankment sealing portal headwall into ground without open seams
-      const berm = new THREE.SphereGeometry(1, 20, 14);
-      berm.scale(p.halfW + 2.8, 4.95, 5.4);
-      earthGeos.push(placeGeo(berm, 0, 0.35, -5.2));
-
-      // Yellow warning trim bar along lintel front face
       accentGeos.push(
         placeGeo(
-          new RoundedBoxGeometry(p.aspHalfW * 2 + 0.25, 0.22, 0.16, 2, 0.04),
+          new RoundedBoxGeometry(p.aspHalfW * 1.45, 0.34, 0.16, 2, 0.04),
           0,
-          3.42,
-          0.76,
+          crownY - 0.22,
+          0.84,
         ),
       );
 
-      // Dark recessed tunnel mouth throat sealed completely inside headwall & earth dome (-Z)
+      // 4) Low-profile tapered hillside earth cap tucked neatly behind headwall (-Z)
+      const berm = new THREE.SphereGeometry(1, 20, 14);
+      berm.scale(archR + 1.9, crownY * 0.72, 4.2);
+      earthGeos.push(placeGeo(berm, 0, 0.25, -4.65));
+
+      // 5) Recessed dark lower tunnel walls & deep backplate (-Z)
       for (const side of [-1, 1] as const) {
         interiorGeos.push(
           placeGeo(
-            new THREE.BoxGeometry(0.24, 3.35, 3.8),
-            side * (p.aspHalfW + 0.06),
-            1.68,
-            -1.75,
+            new THREE.BoxGeometry(0.22, springY + 0.2, 4.2),
+            side * (archR - 0.05),
+            springY * 0.5,
+            -2.1,
           ),
         );
       }
       interiorGeos.push(
         placeGeo(
-          new THREE.BoxGeometry(p.aspHalfW * 2 + 0.36, 0.26, 3.8),
+          new THREE.PlaneGeometry(archR * 2, crownY),
           0,
-          3.32,
-          -1.75,
-        ),
-      );
-      interiorGeos.push(
-        placeGeo(
-          new THREE.PlaneGeometry(p.aspHalfW * 2 + 0.12, 3.32),
-          0,
-          1.66,
-          -3.4,
+          crownY * 0.5,
+          -4.05,
         ),
       );
 
-      // Twin warm portal ceiling lights
-      for (const lx of [-1.4, 1.4]) {
-        bulbGeos.push(placeGeo(new THREE.SphereGeometry(0.18, 12, 10), lx, 3.15, 0.55));
+      // 6) Sleek warm LED linear light strips inside portal ceiling
+      for (const lz of [0.2, -1.1, -2.4]) {
+        for (const lx of [-p.aspHalfW * 0.45, p.aspHalfW * 0.45]) {
+          bulbGeos.push(
+            placeGeo(
+              new THREE.BoxGeometry(0.18, 0.08, 0.72),
+              lx,
+              springY + archR * 0.48,
+              lz,
+            ),
+          );
+        }
       }
     }
 
@@ -1511,6 +1831,505 @@ export class RoadMeshBuilder {
       const merged = mergeGeometriesSimple(towerGeos);
       towerGeos.forEach((g) => g.dispose());
       const mesh = new THREE.Mesh(merged, this.bridgeTowerMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.meshes.push(mesh);
+    }
+
+    if (cableGeos.length > 0) {
+      const merged = mergeGeometriesSimple(cableGeos);
+      cableGeos.forEach((g) => g.dispose());
+      const mesh = new THREE.Mesh(merged, this.bridgeCableMat);
+      this.group.add(mesh);
+      this.meshes.push(mesh);
+    }
+  }
+
+  private addCylinderBetween(
+    list: THREE.BufferGeometry[],
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    radius: number,
+    segments = 8,
+  ): void {
+    const len = a.distanceTo(b);
+    if (len < 0.15) return;
+    const mid = a.clone().add(b).multiplyScalar(0.5);
+    const geo = new THREE.CylinderGeometry(radius, radius, len, segments);
+    const q = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      b.clone().sub(a).normalize(),
+    );
+    geo.applyQuaternion(q);
+    geo.translate(mid.x, mid.y, mid.z);
+    list.push(geo);
+  }
+
+  private buildStyledBridgeSuperstructures(
+    entries: Array<{
+      style: BridgeStyle;
+      seg: RoadSegment;
+      curve: { p0: Vec2; p1: Vec2; p2: Vec2 };
+      halfW: number;
+      basculeHingeA?: { x: number; y: number; z: number; t: number };
+      basculeHingeB?: { x: number; y: number; z: number; t: number };
+    }>,
+    roads: RoadGraph,
+    terrain: TerrainData,
+  ): void {
+    const steelGeos: THREE.BufferGeometry[] = [];
+    const redTowerGeos: THREE.BufferGeometry[] = [];
+    const cableGeos: THREE.BufferGeometry[] = [];
+
+    for (const item of entries) {
+      const { style, seg, curve, halfW } = item;
+      const sideX = halfW + 0.42;
+
+      const sampleEdge = (t: number, side: -1 | 1, yOffset = 0): THREE.Vector3 => {
+        const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, t);
+        const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, t);
+        const rx = -tan.z;
+        const rz = tan.x;
+        const y = getSegmentSampleY(seg, t, pt, roads, terrain);
+        return new THREE.Vector3(pt.x + rx * (side * sideX), y + yOffset, pt.z + rz * (side * sideX));
+      };
+
+      if (style === 'suspension') {
+        // Golden Gate inspired twin red-orange suspension towers + catenary main cables + vertical hangers
+        const tA = 0.26;
+        const tB = 0.74;
+        const towerH = 16.5;
+        for (const tt of [tA, tB]) {
+          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+          const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
+          const yaw = Math.atan2(tan.x, tan.z);
+          const rot = new THREE.Matrix4().makeRotationY(yaw);
+          const y = getSegmentSampleY(seg, tt, pt, roads, terrain);
+          for (const side of [-1, 1] as const) {
+            const leg = new THREE.BoxGeometry(0.95, towerH + 4.5, 1.15);
+            leg.translate(side * sideX, towerH * 0.5 - 2.2, 0);
+            leg.applyMatrix4(rot);
+            leg.translate(pt.x, y, pt.z);
+            redTowerGeos.push(leg);
+          }
+          for (const by of [towerH - 1.2, towerH * 0.66, towerH * 0.36]) {
+            const beam = new THREE.BoxGeometry(sideX * 2 + 0.8, 0.72, 0.85);
+            beam.translate(0, by, 0);
+            beam.applyMatrix4(rot);
+            beam.translate(pt.x, y, pt.z);
+            redTowerGeos.push(beam);
+          }
+        }
+
+        const steps = 20;
+        for (const side of [-1, 1] as const) {
+          let prevPt: THREE.Vector3 | null = null;
+          for (let i = 0; i <= steps; i++) {
+            const t = 0.04 + (i / steps) * 0.92;
+            let cableH: number;
+            if (t < tA) {
+              const u = (t - 0.04) / (tA - 0.04);
+              cableH = 0.8 + (towerH - 1.6) * u * u;
+            } else if (t <= tB) {
+              const u = ((t - tA) / (tB - tA)) * 2 - 1;
+              cableH = 2.8 + (towerH - 3.6) * u * u;
+            } else {
+              const u = (0.96 - t) / (0.96 - tB);
+              cableH = 0.8 + (towerH - 1.6) * u * u;
+            }
+            const topPt = sampleEdge(t, side, cableH);
+            if (prevPt) {
+              this.addCylinderBetween(redTowerGeos, prevPt, topPt, 0.16, 8);
+            }
+            prevPt = topPt;
+
+            if (i % 2 === 0 && i > 0 && i < steps) {
+              const deckPt = sampleEdge(t, side, 0.35);
+              this.addCylinderBetween(cableGeos, deckPt, topPt, 0.055, 6);
+            }
+          }
+        }
+      } else if (style === 'arch') {
+        // Sweeping twin through-arch ribs + top cross-bracing + vertical hangers
+        const archH = Math.max(8.5, Math.min(16.5, seg.length * 0.22));
+        const steps = 18;
+        const leftPts: THREE.Vector3[] = [];
+        const rightPts: THREE.Vector3[] = [];
+
+        for (let i = 0; i <= steps; i++) {
+          const u = i / steps;
+          const t = 0.08 + u * 0.84;
+          const h = Math.sin(u * Math.PI) * archH;
+          const lp = sampleEdge(t, -1, h);
+          const rp = sampleEdge(t, 1, h);
+          leftPts.push(lp);
+          rightPts.push(rp);
+
+          if (i > 0) {
+            this.addCylinderBetween(steelGeos, leftPts[i - 1], lp, 0.34, 8);
+            this.addCylinderBetween(steelGeos, rightPts[i - 1], rp, 0.34, 8);
+          }
+          if (i >= 2 && i <= steps - 2 && i % 2 === 0) {
+            this.addCylinderBetween(cableGeos, sampleEdge(t, -1, 0.35), lp, 0.065, 6);
+            this.addCylinderBetween(cableGeos, sampleEdge(t, 1, 0.35), rp, 0.065, 6);
+            if (h > 4.5) {
+              this.addCylinderBetween(steelGeos, lp, rp, 0.2, 6);
+            }
+          }
+        }
+      } else if (style === 'truss') {
+        // Industrial steel Warren truss cage along both sides + overhead struts
+        const trussH = 4.6;
+        const bays = Math.max(4, Math.min(14, Math.round(seg.length / 7.5)));
+        for (let i = 0; i < bays; i++) {
+          const t0 = 0.06 + (i / bays) * 0.88;
+          const t1 = 0.06 + ((i + 1) / bays) * 0.88;
+          const tm = (t0 + t1) * 0.5;
+          for (const side of [-1, 1] as const) {
+            const b0 = sampleEdge(t0, side, 0.35);
+            const b1 = sampleEdge(t1, side, 0.35);
+            const u0 = sampleEdge(t0, side, trussH);
+            const u1 = sampleEdge(t1, side, trussH);
+            const um = sampleEdge(tm, side, trussH);
+            this.addCylinderBetween(steelGeos, b0, u0, 0.16, 6);
+            this.addCylinderBetween(steelGeos, u0, u1, 0.18, 6);
+            this.addCylinderBetween(steelGeos, b0, um, 0.13, 6);
+            this.addCylinderBetween(steelGeos, um, b1, 0.13, 6);
+            if (i === bays - 1) {
+              this.addCylinderBetween(steelGeos, b1, u1, 0.16, 6);
+            }
+          }
+          this.addCylinderBetween(steelGeos, sampleEdge(t0, -1, trussH), sampleEdge(t0, 1, trussH), 0.16, 6);
+          if (i === bays - 1) {
+            this.addCylinderBetween(steelGeos, sampleEdge(t1, -1, trussH), sampleEdge(t1, 1, trussH), 0.16, 6);
+          }
+        }
+      } else if (style === 'tied_arch') {
+        // Basket-handle inward-leaning twin white steel arches + criss-cross network hangers
+        const archH = Math.max(9.0, Math.min(17.0, seg.length * 0.24));
+        const steps = 18;
+        const leftPts: THREE.Vector3[] = [];
+        const rightPts: THREE.Vector3[] = [];
+
+        const sampleLeanEdge = (t: number, side: -1 | 1, u: number, h: number): THREE.Vector3 => {
+          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, t);
+          const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, t);
+          const rx = -tan.z;
+          const rz = tan.x;
+          const y = getSegmentSampleY(seg, t, pt, roads, terrain);
+          // Lean arches inward toward crown ("basket-handle" silhouette)
+          const leanScale = 1 - Math.sin(u * Math.PI) * 0.52;
+          return new THREE.Vector3(
+            pt.x + rx * (side * sideX * leanScale),
+            y + h,
+            pt.z + rz * (side * sideX * leanScale),
+          );
+        };
+
+        for (let i = 0; i <= steps; i++) {
+          const u = i / steps;
+          const t = 0.06 + u * 0.88;
+          const h = Math.sin(u * Math.PI) * archH;
+          const lp = sampleLeanEdge(t, -1, u, h);
+          const rp = sampleLeanEdge(t, 1, u, h);
+          leftPts.push(lp);
+          rightPts.push(rp);
+
+          if (i > 0) {
+            this.addCylinderBetween(steelGeos, leftPts[i - 1], lp, 0.36, 8);
+            this.addCylinderBetween(steelGeos, rightPts[i - 1], rp, 0.36, 8);
+          }
+          if (i >= 3 && i <= steps - 3 && i % 3 === 0) {
+            this.addCylinderBetween(steelGeos, lp, rp, 0.18, 6);
+          }
+          // Network criss-cross diagonal hangers
+          if (i >= 2 && i <= steps - 2 && i % 2 === 0) {
+            const tPrev = 0.06 + (Math.max(1, i - 2) / steps) * 0.88;
+            const tNext = 0.06 + (Math.min(steps - 1, i + 2) / steps) * 0.88;
+            this.addCylinderBetween(cableGeos, sampleEdge(tPrev, -1, 0.35), lp, 0.055, 6);
+            this.addCylinderBetween(cableGeos, sampleEdge(tNext, -1, 0.35), lp, 0.055, 6);
+            this.addCylinderBetween(cableGeos, sampleEdge(tPrev, 1, 0.35), rp, 0.055, 6);
+            this.addCylinderBetween(cableGeos, sampleEdge(tNext, 1, 0.35), rp, 0.055, 6);
+          }
+        }
+      } else if (style === 'cantilever') {
+        // Forth-Bridge inspired iconic red-oxide double-diamond cantilever towers + suspended center span
+        const towerTs = [0.28, 0.72];
+        const peakH = Math.max(9.5, Math.min(15.5, seg.length * 0.2));
+        const armHalf = 0.2;
+        for (const tt of towerTs) {
+          const tL = Math.max(0.05, tt - armHalf);
+          const tR = Math.min(0.95, tt + armHalf);
+          const tML = (tt + tL) * 0.5;
+          const tMR = (tt + tR) * 0.5;
+          for (const side of [-1, 1] as const) {
+            const baseC = sampleEdge(tt, side, 0.35);
+            const topC = sampleEdge(tt, side, peakH);
+            const tipL = sampleEdge(tL, side, 2.8);
+            const tipR = sampleEdge(tR, side, 2.8);
+            const deckL = sampleEdge(tL, side, 0.35);
+            const deckR = sampleEdge(tR, side, 0.35);
+            const midTopL = sampleEdge(tML, side, peakH * 0.58);
+            const midTopR = sampleEdge(tMR, side, peakH * 0.58);
+            const midDeckL = sampleEdge(tML, side, 0.35);
+            const midDeckR = sampleEdge(tMR, side, 0.35);
+
+            // Main vertical tower column & diagonal upper/lower chords
+            this.addCylinderBetween(redTowerGeos, baseC, topC, 0.34, 8);
+            this.addCylinderBetween(redTowerGeos, topC, tipL, 0.28, 8);
+            this.addCylinderBetween(redTowerGeos, topC, tipR, 0.28, 8);
+            this.addCylinderBetween(redTowerGeos, deckL, tipL, 0.22, 6);
+            this.addCylinderBetween(redTowerGeos, deckR, tipR, 0.22, 6);
+            // Internal web diagonals
+            this.addCylinderBetween(redTowerGeos, baseC, midTopL, 0.2, 6);
+            this.addCylinderBetween(redTowerGeos, baseC, midTopR, 0.2, 6);
+            this.addCylinderBetween(redTowerGeos, midDeckL, midTopL, 0.18, 6);
+            this.addCylinderBetween(redTowerGeos, midDeckR, midTopR, 0.18, 6);
+            this.addCylinderBetween(redTowerGeos, midDeckL, topC, 0.16, 6);
+            this.addCylinderBetween(redTowerGeos, midDeckR, topC, 0.16, 6);
+          }
+          // Overhead portal cross-bracing between left & right cantilever towers
+          this.addCylinderBetween(redTowerGeos, sampleEdge(tt, -1, peakH), sampleEdge(tt, 1, peakH), 0.26, 6);
+          this.addCylinderBetween(redTowerGeos, sampleEdge(tt, -1, peakH * 0.62), sampleEdge(tt, 1, peakH * 0.62), 0.2, 6);
+        }
+        // Center suspended truss linking the two cantilever tips
+        for (const side of [-1, 1] as const) {
+          this.addCylinderBetween(redTowerGeos, sampleEdge(0.48, side, 2.8), sampleEdge(0.52, side, 2.8), 0.22, 6);
+        }
+      } else if (style === 'extradosed') {
+        // Modern low-profile concrete fin pylons with shallow-angle golden/steel stay cables
+        const pylonTs = seg.length >= 60 ? [0.28, 0.72] : [0.5];
+        const finH = 7.4;
+        for (const tt of pylonTs) {
+          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+          const tan = evalQuadBezierTangent(curve.p0, curve.p1, curve.p2, tt);
+          const yaw = Math.atan2(tan.x, tan.z);
+          const rot = new THREE.Matrix4().makeRotationY(yaw);
+          const y = getSegmentSampleY(seg, tt, pt, roads, terrain);
+          for (const side of [-1, 1] as const) {
+            const fin = new RoundedBoxGeometry(0.55, finH, 2.4, 2, 0.08);
+            fin.translate(side * sideX, finH * 0.5 - 0.3, 0);
+            fin.applyMatrix4(rot);
+            fin.translate(pt.x, y, pt.z);
+            steelGeos.push(fin);
+          }
+          for (const dir of [-1, 1] as const) {
+            for (let k = 1; k <= 4; k++) {
+              const dtT = tt + (dir * k * 0.048);
+              if (dtT < 0.05 || dtT > 0.95) continue;
+              const anchorH = finH - 0.45 - k * 0.42;
+              for (const side of [-1, 1] as const) {
+                this.addCylinderBetween(
+                  cableGeos,
+                  sampleEdge(tt, side, anchorH),
+                  sampleEdge(dtT, side, 0.42),
+                  0.07,
+                  6,
+                );
+              }
+            }
+          }
+        }
+      } else if (style === 'covered_timber') {
+        // Scenic traditional wooden covered bridge with pitched timber roof & lattice side bays
+        const eaveH = 4.35;
+        const ridgeH = 6.2;
+        const bays = Math.max(5, Math.min(16, Math.round(seg.length / 5.5)));
+        for (let i = 0; i < bays; i++) {
+          const t0 = 0.05 + (i / bays) * 0.9;
+          const t1 = 0.05 + ((i + 1) / bays) * 0.9;
+          const tm = (t0 + t1) * 0.5;
+          const pt0 = evalQuadBezier(curve.p0, curve.p1, curve.p2, t0);
+          const pt1 = evalQuadBezier(curve.p0, curve.p1, curve.p2, t1);
+          const y0 = getSegmentSampleY(seg, t0, pt0, roads, terrain);
+          const y1 = getSegmentSampleY(seg, t1, pt1, roads, terrain);
+          const ridge0 = new THREE.Vector3(pt0.x, y0 + ridgeH, pt0.z);
+          const ridge1 = new THREE.Vector3(pt1.x, y1 + ridgeH, pt1.z);
+
+          // Ridge beam
+          this.addCylinderBetween(redTowerGeos, ridge0, ridge1, 0.22, 6);
+
+          for (const side of [-1, 1] as const) {
+            const b0 = sampleEdge(t0, side, 0.35);
+            const b1 = sampleEdge(t1, side, 0.35);
+            const e0 = sampleEdge(t0, side, eaveH);
+            const e1 = sampleEdge(t1, side, eaveH);
+            const bm = sampleEdge(tm, side, 1.5);
+            // Vertical timber posts, eave beam, lower waist rail & X-lattice
+            this.addCylinderBetween(redTowerGeos, b0, e0, 0.16, 6);
+            this.addCylinderBetween(redTowerGeos, e0, e1, 0.18, 6);
+            this.addCylinderBetween(redTowerGeos, sampleEdge(t0, side, 1.5), sampleEdge(t1, side, 1.5), 0.14, 6);
+            this.addCylinderBetween(redTowerGeos, b0, bm, 0.1, 6);
+            this.addCylinderBetween(redTowerGeos, bm, b1, 0.1, 6);
+            // Pitched roof rafters & roof planks
+            this.addCylinderBetween(redTowerGeos, e0, ridge0, 0.16, 6);
+            const midRoof0 = e0.clone().lerp(ridge0, 0.5);
+            const midRoof1 = e1.clone().lerp(ridge1, 0.5);
+            this.addCylinderBetween(redTowerGeos, midRoof0, midRoof1, 0.28, 6);
+            const lowRoof0 = e0.clone().lerp(ridge0, 0.2);
+            const lowRoof1 = e1.clone().lerp(ridge1, 0.2);
+            this.addCylinderBetween(redTowerGeos, lowRoof0, lowRoof1, 0.28, 6);
+            const hiRoof0 = e0.clone().lerp(ridge0, 0.8);
+            const hiRoof1 = e1.clone().lerp(ridge1, 0.8);
+            this.addCylinderBetween(redTowerGeos, hiRoof0, hiRoof1, 0.28, 6);
+
+            if (i === bays - 1) {
+              this.addCylinderBetween(redTowerGeos, b1, e1, 0.16, 6);
+              this.addCylinderBetween(redTowerGeos, e1, ridge1, 0.16, 6);
+            }
+          }
+          // Tie beam at eaves
+          this.addCylinderBetween(redTowerGeos, sampleEdge(t0, -1, eaveH), sampleEdge(t0, 1, eaveH), 0.14, 6);
+          if (i === bays - 1) {
+            this.addCylinderBetween(redTowerGeos, sampleEdge(t1, -1, eaveH), sampleEdge(t1, 1, eaveH), 0.14, 6);
+          }
+        }
+      } else if (style === 'bascule') {
+        // Classic harbor double-leaf bascule drawbridge: exact frame-aligned hinges + compact exterior towers
+        const tA = item.basculeHingeA?.t ?? 0.28;
+        const tB = item.basculeHingeB?.t ?? 0.72;
+        const towerH = 10.2;
+        const ptA = item.basculeHingeA
+          ? { x: item.basculeHingeA.x, z: item.basculeHingeA.z }
+          : evalQuadBezier(curve.p0, curve.p1, curve.p2, tA);
+        const ptB = item.basculeHingeB
+          ? { x: item.basculeHingeB.x, z: item.basculeHingeB.z }
+          : evalQuadBezier(curve.p0, curve.p1, curve.p2, tB);
+        const yA = item.basculeHingeA?.y ?? getSegmentSampleY(seg, tA, ptA, roads, terrain);
+        const yB = item.basculeHingeB?.y ?? getSegmentSampleY(seg, tB, ptB, roads, terrain);
+
+        for (const tt of [tA, tB]) {
+          const pt = evalQuadBezier(curve.p0, curve.p1, curve.p2, tt);
+          const groundY = Math.min(terrain.getHeightAt(pt.x, pt.z) - 0.8, terrain.waterLevel - 1.2);
+          const deckY = getSegmentSampleY(seg, tt, pt, roads, terrain);
+          const legLBot = sampleEdge(tt, -1, groundY - deckY);
+          const legRBot = sampleEdge(tt, 1, groundY - deckY);
+          const legLTop = sampleEdge(tt, -1, towerH);
+          const legRTop = sampleEdge(tt, 1, towerH);
+          // Sleek dark-steel twin tower columns + cross-portal gantry (strictly outside sidewalk curb, no intersection intrusion)
+          this.addCylinderBetween(steelGeos, legLBot, legLTop, 0.46, 8);
+          this.addCylinderBetween(steelGeos, legRBot, legRTop, 0.46, 8);
+          this.addCylinderBetween(steelGeos, sampleEdge(tt, -1, towerH * 0.62), sampleEdge(tt, 1, towerH * 0.62), 0.28, 8);
+          this.addCylinderBetween(steelGeos, legLTop, legRTop, 0.34, 8);
+          // Compact outer counterweight knee-braces staying strictly outside the sidewalk edge
+          const backT = tt === tA ? Math.max(0.08, tt - 0.055) : Math.min(0.92, tt + 0.055);
+          for (const side of [-1, 1] as const) {
+            this.addCylinderBetween(steelGeos, sampleEdge(tt, side, towerH * 0.78), sampleEdge(backT, side, 0.35), 0.2, 6);
+          }
+        }
+
+        // Animated twin drawbridge leaves hinged at the EXACT static-mesh cut points (ptA, yA) and (ptB, yB)
+        const spanDx = ptB.x - ptA.x;
+        const spanDz = ptB.z - ptA.z;
+        const spanLen = Math.hypot(spanDx, spanDz);
+        const hingeOverlap = 0.45;
+        const leafLen = Math.max(2.0, spanLen * 0.504);
+        const fullLeafLen = leafLen + hingeOverlap;
+        const spanAngle = Math.atan2(spanDx, spanDz);
+        const slopePitch = Math.atan2(yB - yA, Math.max(0.5, spanLen));
+        const spec = ROAD_SPECS[seg.type];
+        const totalW = spec.totalWidth;
+        const aspW = spec.asphaltWidth;
+        const swW = Math.max(0.4, (totalW - aspW) * 0.5);
+
+        const makeLeaf = (hingeX: number, hingeY: number, hingeZ: number, dirSign: 1 | -1): THREE.Group => {
+          const anchor = new THREE.Group();
+          anchor.position.set(hingeX, hingeY, hingeZ);
+          anchor.rotation.order = 'YXZ';
+          anchor.rotation.y = spanAngle;
+          anchor.rotation.x = -slopePitch;
+          const pivot = new THREE.Group();
+          anchor.add(pivot);
+
+          // Extend slightly behind the hinge (hingeOverlap) so curved bridges never show a V-gap at the tower seam
+          const zMid = dirSign * ((leafLen - hingeOverlap) * 0.5);
+
+          // Sleek dark-steel girder underside (looks crisp from underneath when raised)
+          const soffitGeo = new THREE.BoxGeometry(totalW, 0.52, fullLeafLen);
+          soffitGeo.translate(0, -0.3, zMid);
+          const soffitMesh = new THREE.Mesh(soffitGeo, this.bridgeTowerMat);
+          soffitMesh.castShadow = true;
+          soffitMesh.receiveShadow = true;
+          pivot.add(soffitMesh);
+
+          // Matching dark asphalt roadway surface (top flush with static aspY = y + 0.04)
+          const aspGeo = new THREE.BoxGeometry(aspW, 0.08, fullLeafLen);
+          aspGeo.translate(0, 0.0, zMid);
+          const aspMesh = new THREE.Mesh(aspGeo, this.asphaltMat);
+          aspMesh.receiveShadow = true;
+          pivot.add(aspMesh);
+
+          // Matching centerline stripes (double yellow for 4-lane/landmark, dashed yellow for 2-lane)
+          if (seg.type === 'road_4lane' || seg.type === 'road_bridge') {
+            for (const lx of [-0.14, 0.14]) {
+              const lineGeo = new THREE.BoxGeometry(0.08, 0.02, fullLeafLen - 0.08);
+              lineGeo.translate(lx, 0.055, zMid);
+              const lineMesh = new THREE.Mesh(lineGeo, this.yellowLineMat);
+              pivot.add(lineMesh);
+            }
+          } else {
+            const dashStep = 4.0;
+            const dashLen = 2.0;
+            for (let d = 1.0; d < leafLen - 0.8; d += dashStep) {
+              const segDash = Math.min(dashLen, leafLen - 0.4 - d);
+              if (segDash < 0.4) break;
+              const lineGeo = new THREE.BoxGeometry(0.14, 0.02, segDash);
+              lineGeo.translate(0, 0.055, dirSign * (d + segDash * 0.5));
+              const lineMesh = new THREE.Mesh(lineGeo, this.yellowLineMat);
+              pivot.add(lineMesh);
+            }
+          }
+
+          // Matching light-grey sidewalk shoulders + sleek steel bridge railings (top flush with static sidewalk y)
+          for (const side of [-1, 1] as const) {
+            const swGeo = new THREE.BoxGeometry(swW, 0.12, fullLeafLen);
+            swGeo.translate(side * (aspW * 0.5 + swW * 0.5), -0.055, zMid);
+            const swMesh = new THREE.Mesh(swGeo, this.sidewalkMat);
+            swMesh.receiveShadow = true;
+            pivot.add(swMesh);
+
+            const topRailGeo = new THREE.BoxGeometry(0.14, 0.14, leafLen);
+            topRailGeo.translate(side * (totalW * 0.5 - 0.12), 1.05, dirSign * (leafLen * 0.5));
+            const topRailMesh = new THREE.Mesh(topRailGeo, this.bridgeTowerMat);
+            topRailMesh.castShadow = true;
+            pivot.add(topRailMesh);
+
+            const midRailGeo = new THREE.BoxGeometry(0.1, 0.1, leafLen);
+            midRailGeo.translate(side * (totalW * 0.5 - 0.12), 0.58, dirSign * (leafLen * 0.5));
+            const midRailMesh = new THREE.Mesh(midRailGeo, this.bridgeTowerMat);
+            pivot.add(midRailMesh);
+          }
+
+          this.group.add(anchor);
+          this.meshes.push(anchor);
+          return pivot;
+        };
+
+        const leafA = makeLeaf(ptA.x, yA, ptA.z, 1);
+        const leafB = makeLeaf(ptB.x, yB, ptB.z, -1);
+        this.basculeBridges.push({
+          segId: seg.id,
+          leafA,
+          leafB,
+        });
+      }
+    }
+
+    if (steelGeos.length > 0) {
+      const merged = mergeGeometriesSimple(steelGeos);
+      steelGeos.forEach((g) => g.dispose());
+      const mesh = new THREE.Mesh(merged, this.bridgeTowerMat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.meshes.push(mesh);
+    }
+
+    if (redTowerGeos.length > 0) {
+      const merged = mergeGeometriesSimple(redTowerGeos);
+      redTowerGeos.forEach((g) => g.dispose());
+      const mesh = new THREE.Mesh(merged, this.tunnelAccentMat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.group.add(mesh);
@@ -1799,31 +2618,84 @@ export class RoadMeshBuilder {
     }
     hubY = sorted.length > 0 ? hubY / sorted.length : baseY;
     const groundH = terrain.getHeightAt(node.x, node.z);
+    // Keep intersection hub deck above surrounding sloped terrain so grass never pokes through
+    let maxHubTerrain = groundH;
+    for (const a of sorted) {
+      maxHubTerrain = Math.max(
+        maxHubTerrain,
+        terrain.getHeightAt(a.sideLeft.x, a.sideLeft.z),
+        terrain.getHeightAt(a.sideRight.x, a.sideRight.z),
+      );
+    }
+    hubY = Math.max(hubY, maxHubTerrain + 0.24);
     const isBridgeHub =
       anyBridgeArm || isPureElevated || hubY - groundH > 1.25 || groundH < terrain.waterLevel + 0.25;
     const wallDepth = isBridgeHub ? 1.35 : 1.15;
     const maxFilletRadius = maxHalf * 1.65;
 
-    const centerSide = new THREE.Vector3(node.x, hubY, node.z);
     const centerAsp = new THREE.Vector3(node.x, hubY + 0.04, node.z);
     const deckVerts = isMetro ? metroDeckVerts : asphaltVerts;
+
+    // Pre-pass: detect angular gaps and crossed acute corners so we never draw backwards
+    // curb/retaining-wall arcs through active lanes or X-overlapping crosswalks.
+    const cornerGaps: number[] = [];
+    const cornerCrossed: boolean[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const curr = sorted[i];
+      const next = sorted[(i + 1) % sorted.length];
+      let gap = next.angle - curr.angle;
+      if (gap <= 0) gap += Math.PI * 2;
+      cornerGaps.push(gap);
+
+      const vAx = curr.sideRight.x - node.x;
+      const vAz = curr.sideRight.z - node.z;
+      const vBx = next.sideLeft.x - node.x;
+      const vBz = next.sideLeft.z - node.z;
+      const sideCross = vAx * vBz - vAz * vBx;
+
+      const aspAx = curr.aspRight.x - node.x;
+      const aspAz = curr.aspRight.z - node.z;
+      const aspBx = next.aspLeft.x - node.x;
+      const aspBz = next.aspLeft.z - node.z;
+      const aspCross = aspAx * aspBz - aspAz * aspBx;
+
+      cornerCrossed.push(gap < Math.PI - 0.12 && (sideCross <= 0.1 || aspCross <= 0.1));
+    }
 
     for (let i = 0; i < sorted.length; i++) {
       const curr = sorted[i];
       const next = sorted[(i + 1) % sorted.length];
+      const prevIdx = (i - 1 + sorted.length) % sorted.length;
 
-      // 1. Arm's own mouth triangle (asphalt + sidewalk shoulders)
-      pushTriUp(sidewalkVerts, centerSide, curr.sideLeft, curr.aspLeft);
+      // 1. Arm's own mouth triangle (asphalt only; sidewalks form a closed outer ring in step 2)
       pushTriUp(deckVerts, centerAsp, curr.aspLeft, curr.aspRight);
-      pushTriUp(sidewalkVerts, centerSide, curr.aspRight, curr.sideRight);
 
       // 2. Corner fillet bridging curr.Right -> next.Left
-      let gap = next.angle - curr.angle;
-      if (gap <= 0) gap += Math.PI * 2;
+      const gap = cornerGaps[i];
+      const isCrossedAcute = cornerCrossed[i];
       const edgeSideY = (curr.sideRight.y + next.sideLeft.y) * 0.5;
       const edgeAspY = (curr.aspRight.y + next.aspLeft.y) * 0.5;
 
-      if (Math.abs(gap - Math.PI) < 0.28) {
+      if (isCrossedAcute) {
+        // Adjacent arms' mouths still overlap (e.g. very short acute segment):
+        // fill asphalt cleanly and close any outer sidewalk/skirt gap without drawing backwards arcs.
+        pushTriUp(deckVerts, centerAsp, curr.aspRight, next.aspLeft);
+        pushQuadUp(sidewalkVerts, curr.aspRight, curr.sideRight, next.sideLeft, next.aspLeft);
+        pushSideWall(
+          sidewalkVerts,
+          curr.sideRight,
+          next.sideLeft,
+          (curr.sideRight.x + next.sideLeft.x) * 0.5 - node.x,
+          (curr.sideRight.z + next.sideLeft.z) * 0.5 - node.z,
+          wallDepth,
+        );
+        if (isBridgeHub) {
+          const uCenter = new THREE.Vector3(node.x, hubY - wallDepth, node.z);
+          const uCurrR = new THREE.Vector3(curr.sideRight.x, curr.sideRight.y - wallDepth, curr.sideRight.z);
+          const uNextL = new THREE.Vector3(next.sideLeft.x, next.sideLeft.y - wallDepth, next.sideLeft.z);
+          pushTriDown(soffitVerts, uCenter, uCurrR, uNextL);
+        }
+      } else if (Math.abs(gap - Math.PI) < 0.28) {
         // Straight-through side of a T-junction: flush straight curb + sidewalk shoulder (no bulge)
         pushQuadUp(sidewalkVerts, curr.aspRight, curr.sideRight, next.sideLeft, next.aspLeft);
         pushTriUp(deckVerts, centerAsp, curr.aspRight, next.aspLeft);
@@ -1840,6 +2712,65 @@ export class RoadMeshBuilder {
           const uCurrR = new THREE.Vector3(curr.sideRight.x, curr.sideRight.y - wallDepth, curr.sideRight.z);
           const uNextL = new THREE.Vector3(next.sideLeft.x, next.sideLeft.y - wallDepth, next.sideLeft.z);
           pushTriDown(soffitVerts, uCenter, uCurrR, uNextL);
+        }
+      } else if (gap > Math.PI + 0.18) {
+        // Reflex outer angle (> 190 deg): build a smooth rounded circular arc around the hub
+        // instead of intersecting rays outward into a sharp triangular beak.
+        const angStart = Math.atan2(curr.sideRight.z - node.z, curr.sideRight.x - node.x);
+        const angEnd = Math.atan2(next.sideLeft.z - node.z, next.sideLeft.x - node.x);
+        let sweep = angEnd - angStart;
+        if (sweep <= 0) sweep += Math.PI * 2;
+        const rSideStart = Math.hypot(curr.sideRight.x - node.x, curr.sideRight.z - node.z);
+        const rSideEnd = Math.hypot(next.sideLeft.x - node.x, next.sideLeft.z - node.z);
+        const rAspStart = Math.hypot(curr.aspRight.x - node.x, curr.aspRight.z - node.z);
+        const rAspEnd = Math.hypot(next.aspLeft.x - node.x, next.aspLeft.z - node.z);
+        const midSideR = Math.min(maxHalf * 1.15, (rSideStart + rSideEnd) * 0.5);
+        const midAspR = Math.min(maxHalf * 0.92, (rAspStart + rAspEnd) * 0.5);
+
+        const steps = 12;
+        let prevS = curr.sideRight;
+        let prevA = curr.aspRight;
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          const theta = angStart + sweep * t;
+          const cos = Math.cos(theta);
+          const sin = Math.sin(theta);
+          const archBlend = Math.sin(t * Math.PI);
+          const linSideR = rSideStart + (rSideEnd - rSideStart) * t;
+          const linAspR = rAspStart + (rAspEnd - rAspStart) * t;
+          const rS = linSideR + (midSideR - linSideR) * archBlend * 0.65;
+          const rA = linAspR + (midAspR - linAspR) * archBlend * 0.65;
+          const yS = curr.sideRight.y + (next.sideLeft.y - curr.sideRight.y) * t;
+          const yA = curr.aspRight.y + (next.aspLeft.y - curr.aspRight.y) * t;
+
+          const nextS =
+            s === steps
+              ? next.sideLeft
+              : new THREE.Vector3(node.x + cos * rS, yS, node.z + sin * rS);
+          const nextA =
+            s === steps
+              ? next.aspLeft
+              : new THREE.Vector3(node.x + cos * rA, yA, node.z + sin * rA);
+
+          pushQuadUp(sidewalkVerts, prevA, prevS, nextS, nextA);
+          pushTriUp(deckVerts, centerAsp, prevA, nextA);
+          pushSideWall(
+            sidewalkVerts,
+            prevS,
+            nextS,
+            (prevS.x + nextS.x) * 0.5 - node.x,
+            (prevS.z + nextS.z) * 0.5 - node.z,
+            wallDepth,
+          );
+          if (isBridgeHub) {
+            const uCenter = new THREE.Vector3(node.x, hubY - wallDepth, node.z);
+            const uPrevS = new THREE.Vector3(prevS.x, prevS.y - wallDepth, prevS.z);
+            const uNextS = new THREE.Vector3(nextS.x, nextS.y - wallDepth, nextS.z);
+            pushTriDown(soffitVerts, uCenter, uPrevS, uNextS);
+          }
+
+          prevS = nextS;
+          prevA = nextA;
         }
       } else {
         // Intersect curb tangents inward, clamped so oblique corners never spike
@@ -1907,8 +2838,13 @@ export class RoadMeshBuilder {
         pushTriDown(soffitVerts, uCenter, uCurrL, uCurrR);
       }
 
-      // 3. Crosswalk zebra bars at ground 3+ way intersections
-      if (!isMetro && !isPureElevated && sorted.length >= 3) {
+      // 3. Crosswalk zebra bars at ground 3+ way intersections (skip cramped/overlapping acute mouths)
+      const armCramped =
+        cornerCrossed[i] ||
+        cornerCrossed[prevIdx] ||
+        cornerGaps[i] < 0.62 ||
+        cornerGaps[prevIdx] < 0.62;
+      if (!isMetro && !isPureElevated && sorted.length >= 3 && !armCramped) {
         this.addCrosswalkStripes(curr, whiteVerts);
       }
     }
@@ -2099,9 +3035,16 @@ export class RoadMeshBuilder {
       this.group.remove(obj);
       if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
         obj.geometry.dispose();
+      } else {
+        obj.traverse((child) => {
+          if (child instanceof THREE.Mesh || child instanceof THREE.InstancedMesh) {
+            child.geometry.dispose();
+          }
+        });
       }
     }
     this.meshes = [];
+    this.basculeBridges = [];
   }
 
   public dispose(): void {
@@ -2119,6 +3062,8 @@ export class RoadMeshBuilder {
     this.bridgeCableMat.dispose();
     this.lampPoleMat.dispose();
     this.lampBulbMat.dispose();
+    this.lampPoolMat.dispose();
+    this.lampPoolTex?.dispose();
     this.tunnelConcreteMat.dispose();
     this.tunnelInteriorMat.dispose();
     this.tunnelAccentMat.dispose();

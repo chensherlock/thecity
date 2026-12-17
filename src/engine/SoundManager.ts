@@ -19,7 +19,15 @@ export type SoundEffectId =
   | 'select_aircraft'
   | 'error'
   | 'cash_chime'
-  | 'thunder';
+  | 'thunder'
+  | 'siren_police'
+  | 'siren_fire'
+  | 'siren_ambulance'
+  | 'car_crash'
+  | 'police_whistle'
+  | 'stretcher_load'
+  | 'hospital_arrival'
+  | 'volcano_eruption';
 
 export interface AmbienceState {
   dt: number;
@@ -49,6 +57,14 @@ const COOLDOWN_MS: Partial<Record<SoundEffectId, number>> = {
   terraform_earth: 110,
   terraform_water: 110,
   building_pop: 380,
+  siren_police: 2400,
+  siren_fire: 2600,
+  siren_ambulance: 2400,
+  car_crash: 1200,
+  police_whistle: 3200,
+  stretcher_load: 1800,
+  hospital_arrival: 1800,
+  volcano_eruption: 4000,
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -403,6 +419,69 @@ export class SoundManager {
         this.playTone(t, 82, 34, 0.85, 'sine', 0.24);
         this.playNoise(t + 0.04, 1.35, 280, 'lowpass', 0.34, 0.7);
         this.playNoise(t + 0.22, 0.9, 520, 'bandpass', 0.18, 0.8);
+        break;
+
+      case 'siren_police':
+        // Classic police wail/yelp rising & falling sweep
+        this.playTone(t, 680, 1340, 0.32, 'sawtooth', 0.075);
+        this.playTone(t + 0.32, 1340, 680, 0.32, 'sawtooth', 0.07);
+        this.playTone(t + 0.66, 720, 1420, 0.26, 'sawtooth', 0.065);
+        this.playTone(t + 0.92, 1420, 680, 0.28, 'sawtooth', 0.06);
+        break;
+
+      case 'siren_fire':
+        // Deep fire engine air-horn + resonant wail
+        this.playTone(t, 220, 220, 0.35, 'sawtooth', 0.09);
+        this.playTone(t, 277.18, 277.18, 0.35, 'sawtooth', 0.07);
+        this.playTone(t + 0.36, 440, 860, 0.45, 'triangle', 0.11);
+        this.playTone(t + 0.81, 860, 440, 0.48, 'triangle', 0.1);
+        break;
+
+      case 'siren_ambulance':
+        // Iconic two-tone hi-lo ambulance siren (E5 <-> G5 / B4)
+        this.playTone(t, 880, 880, 0.28, 'triangle', 0.1);
+        this.playTone(t + 0.3, 659.25, 659.25, 0.28, 'triangle', 0.095);
+        this.playTone(t + 0.6, 880, 880, 0.28, 'triangle', 0.095);
+        this.playTone(t + 0.9, 659.25, 659.25, 0.3, 'triangle', 0.09);
+        break;
+
+      case 'car_crash':
+        // Tire screech followed by metallic collision crunch
+        this.playTone(t, 1280, 740, 0.24, 'sawtooth', 0.065);
+        this.playNoise(t + 0.16, 0.34, 980, 'bandpass', 0.22, 0.9);
+        this.playTone(t + 0.18, 145, 52, 0.28, 'triangle', 0.18);
+        break;
+
+      case 'police_whistle':
+        // Crisp traffic police pea-whistle double trill (short-long)
+        for (let i = 0; i < 4; i++) {
+          this.playTone(t + i * 0.045, 2850, 3120, 0.04, 'sine', 0.085);
+        }
+        for (let i = 0; i < 6; i++) {
+          this.playTone(t + 0.26 + i * 0.048, 2920, 3220, 0.044, 'sine', 0.09);
+        }
+        break;
+
+      case 'stretcher_load':
+        // Metallic stretcher lock latch + brief medical monitor beep
+        this.playNoise(t, 0.09, 1650, 'bandpass', 0.11, 2.2);
+        this.playTone(t + 0.06, 520, 380, 0.08, 'triangle', 0.09);
+        this.playTone(t + 0.18, 1046.5, 1046.5, 0.11, 'sine', 0.1);
+        this.playTone(t + 0.33, 1318.5, 1318.5, 0.13, 'sine', 0.1);
+        break;
+
+      case 'hospital_arrival':
+        // Warm reassuring three-note hospital admission chime
+        this.playTone(t, 523.25, 523.25, 0.12, 'sine', 0.11);
+        this.playTone(t + 0.11, 659.25, 659.25, 0.12, 'sine', 0.12);
+        this.playTone(t + 0.22, 783.99, 783.99, 0.26, 'sine', 0.13);
+        break;
+
+      case 'volcano_eruption':
+        // Deep volcanic sub-bass boom + sustained lava/ash roar
+        this.playTone(t, 76, 28, 1.45, 'sawtooth', 0.2);
+        this.playNoise(t, 1.85, 210, 'lowpass', 0.34, 0.65);
+        this.playNoise(t + 0.25, 1.35, 680, 'bandpass', 0.16, 0.9);
         break;
     }
   }

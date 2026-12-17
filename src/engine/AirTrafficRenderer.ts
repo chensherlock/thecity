@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { externalModels } from '../assets/ExternalModelLibrary';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
 import type { AirTrafficSystem, Aircraft } from '../sim/traffic/AirTrafficSystem';
 
@@ -59,6 +60,15 @@ export class AirTrafficRenderer {
   private readonly dummy = new THREE.Object3D();
   private readonly rotorDummy = new THREE.Object3D();
   private readonly tmpColor = new THREE.Color();
+  private readonly externalAircraftMeshes = new Map<
+    string,
+    {
+      kind: 'helicopter' | 'airplane';
+      group: THREE.Group;
+      mainRotor?: THREE.Object3D;
+      tailRotor?: THREE.Object3D;
+    }
+  >();
 
   constructor() {
     // 1) Helicopter geometry
@@ -194,6 +204,7 @@ export class AirTrafficRenderer {
     const dummy = this.dummy;
     const rDummy = this.rotorDummy;
     const col = this.tmpColor;
+    const activeExternalIds = new Set<string>();
 
     for (const ac of air.aircraft.values()) {
       const pose = this.getInterpolatedPose(ac, alpha);
@@ -203,14 +214,40 @@ export class AirTrafficRenderer {
       dummy.scale.set(1, 1, 1);
       dummy.updateMatrix();
 
+      const spinSpeed = ac.phase === 'parked' ? 3.5 : 22;
+      // Use downloaded GLB helicopter / commercial airliner models when loaded
+      if (externalModels.hasAircraftModel(ac.kind)) {
+        let entry = this.externalAircraftMeshes.get(ac.id);
+        if (!entry || entry.kind !== ac.kind) {
+          if (entry) this.group.remove(entry.group);
+          const cloned = externalModels.cloneAircraftModel(ac.kind, ac.colorIndex);
+          if (cloned) {
+            this.group.add(cloned);
+            entry = { kind: ac.kind, group: cloned };
+            if (ac.kind === 'helicopter') {
+              // The AW101 file spells the main rotor pivot "propellar".
+              entry.mainRotor = cloned.getObjectByName('AW101_propellar');
+              entry.tailRotor = cloned.getObjectByName('AW101_backrotor');
+            }
+            this.externalAircraftMeshes.set(ac.id, entry);
+          }
+        }
+        if (entry) {
+          entry.group.position.set(pose.x, pose.y, pose.z);
+          entry.group.rotation.set(pose.pitch, pose.angle, pose.bank, 'YXZ');
+          if (entry.mainRotor) entry.mainRotor.rotation.y = elapsedSeconds * spinSpeed;
+          if (entry.tailRotor) entry.tailRotor.rotation.x = elapsedSeconds * spinSpeed * 1.4;
+          activeExternalIds.add(ac.id);
+          continue;
+        }
+      }
+
       if (ac.kind === 'helicopter') {
         if (heliCount >= this.capacity) continue;
         this.heliBodyMesh.setMatrixAt(heliCount, dummy.matrix);
         this.heliGlassMesh.setMatrixAt(heliCount, dummy.matrix);
         col.setHex(HELI_COLORS[ac.colorIndex % HELI_COLORS.length]);
         this.heliBodyMesh.setColorAt(heliCount, col);
-
-        const spinSpeed = ac.phase === 'parked' ? 3.5 : 22.0;
 
         // Main rotor positioned atop cabin mast in helicopter local space
         rDummy.position.set(0, 1.56, 0.15);
@@ -238,6 +275,13 @@ export class AirTrafficRenderer {
           col.setHex(AIRLINE_COLORS[ac.colorIndex % AIRLINE_COLORS.length]),
         );
         planeCount += 1;
+      }
+    }
+
+    for (const [id, entry] of this.externalAircraftMeshes) {
+      if (!activeExternalIds.has(id)) {
+        this.group.remove(entry.group);
+        this.externalAircraftMeshes.delete(id);
       }
     }
 
@@ -278,6 +322,10 @@ export class AirTrafficRenderer {
     this.heliGlassMesh.dispose();
     this.heliMainRotorMesh.dispose();
     this.heliTailRotorMesh.dispose();
+    for (const entry of this.externalAircraftMeshes.values()) {
+      this.group.remove(entry.group);
+    }
+    this.externalAircraftMeshes.clear();
     this.planeBodyMesh.dispose();
     this.planeAccentMesh.dispose();
   }

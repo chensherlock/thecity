@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { buildPassengerFerry } from '../assets/PassengerFerry';
+import { externalModels } from '../assets/ExternalModelLibrary';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
-import type { Boat, BoatSystem } from '../sim/traffic/BoatSystem';
+import type { Boat, BoatKind, BoatSystem } from '../sim/traffic/BoatSystem';
 
 const HULL_COLORS = [0xf8fafc, 0x0ea5e9, 0xef4444, 0x10b981, 0xf59e0b, 0x6366f1];
 
@@ -176,7 +178,7 @@ export class BoatRenderer {
 
   private readonly hullMat: THREE.MeshStandardMaterial;
   private readonly sailMat: THREE.MeshStandardMaterial;
-  private readonly glassMat: THREE.MeshStandardMaterial;
+  private readonly ferryCabinMat: THREE.MeshStandardMaterial;
   private readonly cargoMat: THREE.MeshStandardMaterial;
   private readonly cruiseDeckMat: THREE.MeshStandardMaterial;
   private readonly cruiseWindowMat: THREE.MeshStandardMaterial;
@@ -193,6 +195,7 @@ export class BoatRenderer {
   private readonly cargoStackMesh: THREE.InstancedMesh;
   private readonly cruiseHullMesh: THREE.InstancedMesh;
   private readonly cruiseDecksMesh: THREE.InstancedMesh;
+  private readonly externalBoatMeshes = new Map<string, { kind: BoatKind; group: THREE.Group }>();
   private readonly cruiseGlassMesh: THREE.InstancedMesh;
   private readonly cruiseAccentMesh: THREE.InstancedMesh;
   private readonly cruisePoolMesh: THREE.InstancedMesh;
@@ -225,21 +228,9 @@ export class BoatRenderer {
     jibSail.translate(0, 2.1, 1.15);
     this.sailRigGeo = mergeGeometriesSimple([mast, mainSail, jibSail]);
 
-    // 2) Passenger Ferry (wide hull + 2-tier white deckhouse)
-    const ferryBow = new THREE.ConeGeometry(1.45, 1.8, 16);
-    ferryBow.rotateY(Math.PI / 4);
-    ferryBow.rotateX(Math.PI / 2);
-    ferryBow.scale(1.2, 0.55, 1.0);
-    ferryBow.translate(0, 0.42, 3.4);
-    this.ferryHullGeo = mergeGeometriesSimple([
-      makeBox(2.45, 0.85, 5.2, 0, 0.38, -0.2),
-      ferryBow,
-    ]);
-    this.ferryCabinGeo = mergeGeometriesSimple([
-      makeBox(2.1, 0.88, 3.8, 0, 1.22, -0.35),
-      makeBox(1.55, 0.65, 2.2, 0, 1.98, 0.15),
-      makeBox(0.32, 0.75, 0.42, 0, 2.55, -0.8),
-    ]);
+    const ferry = buildPassengerFerry();
+    this.ferryHullGeo = ferry.hull;
+    this.ferryCabinGeo = ferry.cabin;
 
     // 3) Cargo Ship (long freighter hull + rear bridge + stacked cargo containers)
     const cargoBow = new THREE.ConeGeometry(1.75, 2.6, 16);
@@ -322,8 +313,8 @@ export class BoatRenderer {
       roughness: 0.72,
       flatShading: false,
     });
-    this.glassMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
+    this.ferryCabinMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
       roughness: 0.5,
       flatShading: false,
     });
@@ -379,7 +370,7 @@ export class BoatRenderer {
     this.sailHullMesh = this.makeInstanced(this.sailHullGeo, this.hullMat, true);
     this.sailRigMesh = this.makeInstanced(this.sailRigGeo, this.sailMat, true);
     this.ferryHullMesh = this.makeInstanced(this.ferryHullGeo, this.hullMat, true);
-    this.ferryCabinMesh = this.makeInstanced(this.ferryCabinGeo, this.glassMat, true);
+    this.ferryCabinMesh = this.makeInstanced(this.ferryCabinGeo, this.ferryCabinMat, true);
     this.cargoHullMesh = this.makeInstanced(this.cargoHullGeo, this.hullMat, true);
     this.cargoStackMesh = this.makeInstanced(this.cargoStackGeo, this.cargoMat, true);
     this.cruiseHullMesh = this.makeInstanced(this.cruiseHullGeo, this.hullMat, true);
@@ -434,7 +425,7 @@ export class BoatRenderer {
     const x = b.prevX + (b.x - b.prevX) * alpha;
     const z = b.prevZ + (b.z - b.prevZ) * alpha;
     const angle = lerpAngle(b.prevAngle, b.angle, alpha);
-    const bob = Math.sin(elapsedSeconds * 2.1 + b.bobPhase) * 0.08;
+    const bob = Math.sin(elapsedSeconds * 1.35 + b.bobPhase) * 0.045;
     return { x, y: b.y + tideOffset + bob, z, angle };
   }
 
@@ -454,14 +445,16 @@ export class BoatRenderer {
     let cruiseCount = 0;
     let wakeCount = 0;
     let rippleCount = 0;
+    const activeExternalBoatIds = new Set<string>();
 
     const dummy = this.dummy;
+    dummy.rotation.order = 'YXZ';
     const col = this.tmpColor;
 
     for (const b of boats.boats.values()) {
       const pose = this.getInterpolatedPose(b, alpha, elapsedSeconds, tideOffset);
-      const rollMag = b.kind === 'cruise_ship' ? 0.025 : 0.055;
-      const roll = Math.sin(elapsedSeconds * 1.7 + b.bobPhase) * rollMag;
+      const rollMag = b.kind === 'cruise_ship' ? 0.015 : 0.03;
+      const roll = Math.sin(elapsedSeconds * 1.15 + b.bobPhase) * rollMag;
 
       if (b.state !== 'boarding' && b.speed > 0.3 && wakeCount < this.capacity) {
         const s =
@@ -500,6 +493,31 @@ export class BoatRenderer {
       dummy.scale.set(1, 1, 1);
       dummy.updateMatrix();
 
+      // Use downloaded Kenney CC0 Watercraft 3D models when loaded
+      if (!b.rescueId && externalModels.hasBoatModel(b.kind)) {
+        let entry = this.externalBoatMeshes.get(b.id);
+        if (!entry || entry.kind !== b.kind) {
+          if (entry) {
+            this.group.remove(entry.group);
+          }
+          const cloned = externalModels.cloneBoatModel(b.kind);
+          if (cloned) {
+            cloned.rotation.order = 'YXZ';
+            this.group.add(cloned);
+            entry = { kind: b.kind, group: cloned };
+            this.externalBoatMeshes.set(b.id, entry);
+          }
+        }
+        if (entry) {
+          entry.group.rotation.order = 'YXZ';
+          entry.group.position.set(pose.x, pose.y - 0.12, pose.z);
+          entry.group.rotation.set(0, pose.angle, roll);
+          entry.group.scale.setScalar(1);
+          activeExternalBoatIds.add(b.id);
+          continue;
+        }
+      }
+
       if (b.kind === 'sailboat') {
         if (sailCount >= this.capacity) continue;
         this.sailHullMesh.setMatrixAt(sailCount, dummy.matrix);
@@ -511,7 +529,7 @@ export class BoatRenderer {
         if (ferryCount >= this.capacity) continue;
         this.ferryHullMesh.setMatrixAt(ferryCount, dummy.matrix);
         this.ferryCabinMesh.setMatrixAt(ferryCount, dummy.matrix);
-        this.ferryHullMesh.setColorAt(ferryCount, col.setHex(0x1d4ed8));
+        this.ferryHullMesh.setColorAt(ferryCount, col.setHex(b.rescueId ? 0xff5015 : 0x1d4ed8));
         ferryCount += 1;
       } else if (b.kind === 'cruise_ship') {
         if (cruiseCount >= this.capacity) continue;
@@ -528,6 +546,13 @@ export class BoatRenderer {
         this.cargoStackMesh.setMatrixAt(cargoCount, dummy.matrix);
         this.cargoHullMesh.setColorAt(cargoCount, col.setHex(0x334155));
         cargoCount += 1;
+      }
+    }
+
+    for (const [id, entry] of this.externalBoatMeshes) {
+      if (!activeExternalBoatIds.has(id)) {
+        this.group.remove(entry.group);
+        this.externalBoatMeshes.delete(id);
       }
     }
 
@@ -588,7 +613,7 @@ export class BoatRenderer {
     this.wakeTex?.dispose();
     this.hullMat.dispose();
     this.sailMat.dispose();
-    this.glassMat.dispose();
+    this.ferryCabinMat.dispose();
     this.cargoMat.dispose();
     this.cruiseDeckMat.dispose();
     this.cruiseWindowMat.dispose();
@@ -607,6 +632,10 @@ export class BoatRenderer {
     this.cruiseGlassMesh.dispose();
     this.cruiseAccentMesh.dispose();
     this.cruisePoolMesh.dispose();
+    for (const entry of this.externalBoatMeshes.values()) {
+      this.group.remove(entry.group);
+    }
+    this.externalBoatMeshes.clear();
     this.wakeMesh.dispose();
     this.wakeRippleMesh.dispose();
   }

@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { externalModels } from '../assets/ExternalModelLibrary';
 import { mergeGeometriesSimple } from '../assets/GeoUtils';
 import { PALETTE } from '../assets/Palette';
 import type { TerrainData } from '../sim/TerrainData';
-import type { TrafficSystem, Vehicle } from '../sim/traffic/TrafficSystem';
+import type { TrafficSystem, Vehicle, VehicleKind } from '../sim/traffic/TrafficSystem';
 import { getRoadDeckY } from './RoadMeshBuilder';
 
 function lerpAngle(a: number, b: number, t: number): number {
@@ -154,9 +155,18 @@ export class TrafficRenderer {
   private readonly bikeFrameGeo: THREE.BufferGeometry;
   private readonly bikeWheelGeo: THREE.BufferGeometry;
   private readonly bikeRiderGeo: THREE.BufferGeometry;
-  private readonly svcBaseGeo: THREE.BufferGeometry;
-  private readonly svcTopGeo: THREE.BufferGeometry;
-  private readonly svcBeaconGeo: THREE.BufferGeometry;
+  private readonly fireBodyGeo: THREE.BufferGeometry;
+  private readonly fireDetailGeo: THREE.BufferGeometry;
+  private readonly fireBeaconGeo: THREE.BufferGeometry;
+  private readonly policeBaseGeo: THREE.BufferGeometry;
+  private readonly policeTopGeo: THREE.BufferGeometry;
+  private readonly policeGlassGeo: THREE.BufferGeometry;
+  private readonly policeBeaconLGeo: THREE.BufferGeometry;
+  private readonly policeBeaconRGeo: THREE.BufferGeometry;
+  private readonly ambBodyGeo: THREE.BufferGeometry;
+  private readonly ambGlassGeo: THREE.BufferGeometry;
+  private readonly ambCrossGeo: THREE.BufferGeometry;
+  private readonly ambBeaconGeo: THREE.BufferGeometry;
   private readonly busBodyGeo: THREE.BufferGeometry;
   private readonly busGlassGeo: THREE.BufferGeometry;
   private readonly busWheelGeo: THREE.BufferGeometry;
@@ -170,6 +180,10 @@ export class TrafficRenderer {
   private readonly headlightTex: THREE.CanvasTexture | null;
   private readonly poleGeo: THREE.BufferGeometry;
   private readonly lightGeo: THREE.SphereGeometry;
+  private readonly externalVehicleMeshes = new Map<
+    string,
+    { kind: VehicleKind; group: THREE.Group }
+  >();
 
   private readonly vehicleMat: THREE.MeshStandardMaterial;
   private readonly cabinMat: THREE.MeshStandardMaterial;
@@ -178,6 +192,10 @@ export class TrafficRenderer {
   private readonly tankerMat: THREE.MeshStandardMaterial;
   private readonly taxiSignMat: THREE.MeshStandardMaterial;
   private readonly svcTopMat: THREE.MeshStandardMaterial;
+  private readonly policeGlossMat: THREE.MeshStandardMaterial;
+  private readonly policeWhiteMat: THREE.MeshStandardMaterial;
+  private readonly ambWhiteMat: THREE.MeshStandardMaterial;
+  private readonly ambRedMat: THREE.MeshStandardMaterial;
   private readonly metroStripeMat: THREE.MeshStandardMaterial;
   private readonly signalLightMat: THREE.MeshBasicMaterial;
   private readonly tailLightMat: THREE.MeshBasicMaterial;
@@ -202,10 +220,21 @@ export class TrafficRenderer {
   private bikeFrameMesh: THREE.InstancedMesh;
   private bikeWheelMesh: THREE.InstancedMesh;
   private bikeRiderMesh: THREE.InstancedMesh;
-  private svcBaseMesh: THREE.InstancedMesh;
-  private svcTopMesh: THREE.InstancedMesh;
-  private svcBeaconMesh: THREE.InstancedMesh;
-  private svcWheelMesh: THREE.InstancedMesh;
+  private fireBodyMesh: THREE.InstancedMesh;
+  private fireDetailMesh: THREE.InstancedMesh;
+  private fireBeaconMesh: THREE.InstancedMesh;
+  private fireWheelMesh: THREE.InstancedMesh;
+  private policeBaseMesh: THREE.InstancedMesh;
+  private policeTopMesh: THREE.InstancedMesh;
+  private policeGlassMesh: THREE.InstancedMesh;
+  private policeBeaconLMesh: THREE.InstancedMesh;
+  private policeBeaconRMesh: THREE.InstancedMesh;
+  private policeWheelMesh: THREE.InstancedMesh;
+  private ambBodyMesh: THREE.InstancedMesh;
+  private ambGlassMesh: THREE.InstancedMesh;
+  private ambCrossMesh: THREE.InstancedMesh;
+  private ambBeaconMesh: THREE.InstancedMesh;
+  private ambWheelMesh: THREE.InstancedMesh;
   private busBodyMesh: THREE.InstancedMesh;
   private busGlassMesh: THREE.InstancedMesh;
   private busWheelMesh: THREE.InstancedMesh;
@@ -365,18 +394,97 @@ export class TrafficRenderer {
     bikeHelmet.translate(0, 1.44, 0.1);
     this.bikeRiderGeo = mergeGeometriesSimple([bikeTorso, bikeHelmet]);
 
-    // 3) Emergency vehicles (fire/police/ambulance)
-    this.svcBaseGeo = mergeGeometriesSimple([
-      makeBoxGeo(1.86, 0.72, 3.6, 0, 0.6, 0),
-      makeBoxGeo(1.76, 0.18, 0.95, 0, 1.02, 1.25),
+    // 3) Dedicated Emergency Vehicles: Fire Truck, Police Cruiser, Ambulance
+    // 3a) Fire Truck: long bright red cab + equipment body + silver aerial ladder + red lightbar
+    this.fireBodyGeo = mergeGeometriesSimple([
+      makeBoxGeo(2.02, 1.24, 1.5, 0, 0.96, 1.48), // front cab
+      makeBoxGeo(2.06, 1.22, 3.1, 0, 0.95, -0.78), // rear pump/hose body
+      makeBoxGeo(1.88, 0.24, 0.14, 0, 0.44, 2.26), // heavy bumper
+    ]);
+    const ladderRailL = makeBoxGeo(0.11, 0.14, 3.4, -0.34, 1.88, -0.55);
+    const ladderRailR = makeBoxGeo(0.11, 0.14, 3.4, 0.34, 1.88, -0.55);
+    const ladderRungs: THREE.BufferGeometry[] = [];
+    for (let r = -1.95; r <= 0.95; r += 0.48) {
+      ladderRungs.push(makeBoxGeo(0.66, 0.08, 0.08, 0, 1.88, r));
+    }
+    this.fireDetailGeo = mergeGeometriesSimple([
+      makeBoxGeo(2.1, 0.2, 4.45, 0, 0.72, -0.02), // white side livery stripe
+      makeBoxGeo(1.78, 0.48, 0.12, 0, 1.22, 2.24), // windshield
+      ladderRailL,
+      ladderRailR,
+      ...ladderRungs,
+    ]);
+    this.fireBeaconGeo = mergeGeometriesSimple([
+      makeBoxGeo(0.45, 0.24, 0.34, -0.45, 1.72, 1.55),
+      makeBoxGeo(0.45, 0.24, 0.34, 0.45, 1.72, 1.55),
     ]);
 
-    this.svcTopGeo = mergeGeometriesSimple([
-      makeBoxGeo(1.56, 0.48, 2.18, 0, 1.2, -0.32),
-      makeBoxGeo(0.24, 0.14, 1.45, 0, 1.5, -0.65),
+    // 3b) Police Cruiser: sculpted glossy black/white interceptor + tinted windows + push bar + spoiler + split LED lightbar
+    this.policeBaseGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.82, 0.44, 1.24, 0, 0.5, 1.12), // sculpted black front hood & fenders
+      makeBoxGeo(1.72, 0.16, 0.88, 0, 0.74, 1.08), // raised hood contour
+      makeBoxGeo(1.82, 0.46, 1.12, 0, 0.5, -1.16), // black rear trunk & fenders
+      makeBoxGeo(1.68, 0.14, 0.72, 0, 0.74, -1.2), // rear decklid
+      makeBoxGeo(1.52, 0.08, 0.22, 0, 0.9, -1.58), // pursuit rear spoiler
+      makeBoxGeo(1.06, 0.34, 0.18, 0, 0.48, 1.78), // heavy front push bar
+      makeBoxGeo(0.08, 0.28, 0.14, -0.44, 0.48, 1.84), // push bar upright L
+      makeBoxGeo(0.08, 0.28, 0.14, 0.44, 0.48, 1.84), // push bar upright R
+      makeBoxGeo(0.22, 0.12, 0.14, -0.96, 0.86, 0.45), // side mirror L
+      makeBoxGeo(0.22, 0.12, 0.14, 0.96, 0.86, 0.45), // side mirror R
+    ]);
+    this.policeGlassGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.5, 0.44, 1.62, 0, 0.98, -0.14), // tinted wraparound cabin greenhouse
+      makeBoxGeo(1.26, 0.18, 0.08, 0, 0.52, 1.75), // front radiator grille
+    ]);
+    this.policeTopGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.86, 0.48, 1.38, 0, 0.52, -0.06), // glossy white middle doors
+      makeBoxGeo(1.4, 0.12, 1.44, 0, 1.25, -0.14), // glossy white roof cap
+      makeBoxGeo(1.06, 0.07, 0.22, 0, 1.34, -0.06), // lightbar mount rail
+    ]);
+    this.policeBeaconLGeo = mergeGeometriesSimple([
+      makeBoxGeo(0.48, 0.19, 0.28, -0.28, 1.44, -0.06),
+      makeBoxGeo(0.24, 0.1, 0.1, -0.46, 0.96, -1.04), // rear deck flasher L
+    ]);
+    this.policeBeaconRGeo = mergeGeometriesSimple([
+      makeBoxGeo(0.48, 0.19, 0.28, 0.28, 1.44, -0.06),
+      makeBoxGeo(0.24, 0.1, 0.1, 0.46, 0.96, -1.04), // rear deck flasher R
     ]);
 
-    this.svcBeaconGeo = makeBoxGeo(0.95, 0.22, 0.42, 0, 1.56, 0.38);
+    // 3c) Ambulance: detailed glossy medical van + tinted cab/rear windows + AC unit + step bumper + 3D crosses + LED lightbars
+    this.ambBodyGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.94, 0.72, 1.36, 0, 0.68, 1.38), // front cab lower body
+      makeBoxGeo(1.82, 0.34, 0.72, 0, 0.94, 1.64), // sloped hood
+      makeBoxGeo(1.82, 0.14, 0.92, 0, 1.54, 1.18), // cab roof
+      makeBoxGeo(2.08, 1.52, 2.84, 0, 1.12, -0.66), // tall medical box compartment
+      makeBoxGeo(1.24, 0.22, 1.05, 0, 1.98, -0.95), // rooftop medical AC unit
+      makeBoxGeo(2.06, 0.16, 0.28, 0, 0.34, -2.14), // rear diamond-plate step bumper
+      makeBoxGeo(0.22, 0.18, 0.14, -1.04, 1.06, 1.48), // side mirror L
+      makeBoxGeo(0.22, 0.18, 0.14, 1.04, 1.06, 1.48), // side mirror R
+    ]);
+    this.ambGlassGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.74, 0.46, 0.88, 0, 1.28, 1.24), // cab tinted windshield & side windows
+      makeBoxGeo(0.56, 0.44, 0.08, -0.44, 1.42, -2.09), // rear left door window
+      makeBoxGeo(0.56, 0.44, 0.08, 0.44, 1.42, -2.09), // rear right door window
+      makeBoxGeo(1.32, 0.22, 0.08, 0, 0.56, 2.08), // front grille
+    ]);
+    this.ambCrossGeo = mergeGeometriesSimple([
+      makeBoxGeo(2.12, 0.22, 2.86, 0, 0.74, -0.66), // wraparound reflective red stripe
+      makeBoxGeo(1.98, 0.14, 1.38, 0, 0.7, 1.38), // front cab red stripe
+      // Side 3D red crosses (both left/right faces)
+      makeBoxGeo(2.14, 0.64, 0.22, 0, 1.34, -0.66),
+      makeBoxGeo(2.14, 0.22, 0.64, 0, 1.34, -0.66),
+      // Rear door medical cross
+      makeBoxGeo(0.42, 0.14, 0.08, 0, 0.98, -2.1),
+      makeBoxGeo(0.14, 0.42, 0.08, 0, 0.98, -2.1),
+      // Roof medical cross
+      makeBoxGeo(0.78, 0.08, 0.24, 0, 1.9, -0.18),
+      makeBoxGeo(0.24, 0.08, 0.78, 0, 1.9, -0.18),
+    ]);
+    this.ambBeaconGeo = mergeGeometriesSimple([
+      makeBoxGeo(1.36, 0.2, 0.3, 0, 1.96, 0.58), // front roof LED lightbar
+      makeBoxGeo(0.32, 0.16, 0.18, -0.82, 1.88, -2.02), // rear corner flasher L
+      makeBoxGeo(0.32, 0.16, 0.18, 0.82, 1.88, -2.02), // rear corner flasher R
+    ]);
 
     // 3b) City Bus (elongated body + panoramic windows + rooftop AC + 4 wheels)
     this.busBodyGeo = mergeGeometriesSimple([
@@ -426,15 +534,17 @@ export class TrafficRenderer {
     this.headlightTex = createHeadlightBeamTexture();
 
     // 4) Cantilevered intersection traffic signal mast + 3-aspect hood box
+    // Pole stands on the right-hand sidewalk; arm cantilevers laterally (+X = left) over incoming lanes,
+    // with visors and lights facing -Z (toward approaching drivers).
     const mastPole = new THREE.CylinderGeometry(0.11, 0.15, 3.9, 18);
     mastPole.translate(0, 1.95, 0);
     const mastBase = new THREE.CylinderGeometry(0.24, 0.28, 0.32, 18);
     mastBase.translate(0, 0.16, 0);
-    const armBeam = makeBoxGeo(0.14, 0.14, 1.55, 0, 3.72, 0.72);
-    const signalBox = makeBoxGeo(0.42, 0.96, 0.36, 0, 3.65, 1.38);
-    const visorTop = makeBoxGeo(0.44, 0.06, 0.22, 0, 4.02, 1.58);
-    const visorMid = makeBoxGeo(0.44, 0.06, 0.22, 0, 3.7, 1.58);
-    const visorBot = makeBoxGeo(0.44, 0.06, 0.22, 0, 3.38, 1.58);
+    const armBeam = makeBoxGeo(1.65, 0.14, 0.14, 0.78, 3.72, 0);
+    const signalBox = makeBoxGeo(0.42, 0.96, 0.36, 1.48, 3.65, 0);
+    const visorTop = makeBoxGeo(0.44, 0.06, 0.22, 1.48, 4.02, -0.2);
+    const visorMid = makeBoxGeo(0.44, 0.06, 0.22, 1.48, 3.7, -0.2);
+    const visorBot = makeBoxGeo(0.44, 0.06, 0.22, 1.48, 3.38, -0.2);
     this.poleGeo = mergeGeometriesSimple([
       mastBase,
       mastPole,
@@ -488,6 +598,32 @@ export class TrafficRenderer {
       roughness: 0.55,
       flatShading: false,
     });
+    this.policeGlossMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.22,
+      metalness: 0.42,
+      flatShading: false,
+    });
+    this.policeWhiteMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.26,
+      metalness: 0.16,
+      flatShading: false,
+    });
+    this.ambWhiteMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.24,
+      metalness: 0.16,
+      flatShading: false,
+    });
+    this.ambRedMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0x7f1d1d,
+      emissiveIntensity: 0.2,
+      roughness: 0.3,
+      metalness: 0.14,
+      flatShading: false,
+    });
     this.metroStripeMat = new THREE.MeshStandardMaterial({
       color: 0x0ea5e9,
       roughness: 0.42,
@@ -533,10 +669,21 @@ export class TrafficRenderer {
     this.bikeFrameMesh = this.makeInstanced(this.bikeFrameGeo, this.vehicleMat, this.vehicleCapacity, true);
     this.bikeWheelMesh = this.makeInstanced(this.bikeWheelGeo, this.darkMat, this.vehicleCapacity, false);
     this.bikeRiderMesh = this.makeInstanced(this.bikeRiderGeo, this.svcTopMat, this.vehicleCapacity, true);
-    this.svcBaseMesh = this.makeInstanced(this.svcBaseGeo, this.vehicleMat, this.svcCapacity, true);
-    this.svcTopMesh = this.makeInstanced(this.svcTopGeo, this.svcTopMat, this.svcCapacity, true);
-    this.svcBeaconMesh = this.makeInstanced(this.svcBeaconGeo, this.signalLightMat, this.svcCapacity, false);
-    this.svcWheelMesh = this.makeInstanced(this.carWheelGeo, this.darkMat, this.svcCapacity, false);
+    this.fireBodyMesh = this.makeInstanced(this.fireBodyGeo, this.vehicleMat, this.svcCapacity, true);
+    this.fireDetailMesh = this.makeInstanced(this.fireDetailGeo, this.svcTopMat, this.svcCapacity, true);
+    this.fireBeaconMesh = this.makeInstanced(this.fireBeaconGeo, this.signalLightMat, this.svcCapacity, false);
+    this.fireWheelMesh = this.makeInstanced(this.truckWheelGeo, this.darkMat, this.svcCapacity, false);
+    this.policeBaseMesh = this.makeInstanced(this.policeBaseGeo, this.policeGlossMat, this.svcCapacity, true);
+    this.policeTopMesh = this.makeInstanced(this.policeTopGeo, this.policeWhiteMat, this.svcCapacity, true);
+    this.policeGlassMesh = this.makeInstanced(this.policeGlassGeo, this.cabinMat, this.svcCapacity, false);
+    this.policeBeaconLMesh = this.makeInstanced(this.policeBeaconLGeo, this.signalLightMat, this.svcCapacity, false);
+    this.policeBeaconRMesh = this.makeInstanced(this.policeBeaconRGeo, this.signalLightMat, this.svcCapacity, false);
+    this.policeWheelMesh = this.makeInstanced(this.carWheelGeo, this.darkMat, this.svcCapacity, false);
+    this.ambBodyMesh = this.makeInstanced(this.ambBodyGeo, this.ambWhiteMat, this.svcCapacity, true);
+    this.ambGlassMesh = this.makeInstanced(this.ambGlassGeo, this.cabinMat, this.svcCapacity, false);
+    this.ambCrossMesh = this.makeInstanced(this.ambCrossGeo, this.ambRedMat, this.svcCapacity, false);
+    this.ambBeaconMesh = this.makeInstanced(this.ambBeaconGeo, this.signalLightMat, this.svcCapacity, false);
+    this.ambWheelMesh = this.makeInstanced(this.carWheelGeo, this.darkMat, this.svcCapacity, false);
     this.busBodyMesh = this.makeInstanced(this.busBodyGeo, this.vehicleMat, this.transitCapacity, true);
     this.busGlassMesh = this.makeInstanced(this.busGlassGeo, this.cabinMat, this.transitCapacity, false);
     this.busWheelMesh = this.makeInstanced(this.busWheelGeo, this.darkMat, this.transitCapacity, false);
@@ -593,10 +740,21 @@ export class TrafficRenderer {
       this.bikeFrameMesh,
       this.bikeWheelMesh,
       this.bikeRiderMesh,
-      this.svcBaseMesh,
-      this.svcTopMesh,
-      this.svcBeaconMesh,
-      this.svcWheelMesh,
+      this.fireBodyMesh,
+      this.fireDetailMesh,
+      this.fireBeaconMesh,
+      this.fireWheelMesh,
+      this.policeBaseMesh,
+      this.policeTopMesh,
+      this.policeGlassMesh,
+      this.policeBeaconLMesh,
+      this.policeBeaconRMesh,
+      this.policeWheelMesh,
+      this.ambBodyMesh,
+      this.ambGlassMesh,
+      this.ambCrossMesh,
+      this.ambBeaconMesh,
+      this.ambWheelMesh,
       this.busBodyMesh,
       this.busGlassMesh,
       this.busWheelMesh,
@@ -643,7 +801,7 @@ export class TrafficRenderer {
     const curPitch = Number.isFinite(v.pitch) ? (v.pitch as number) : 0;
     const pitch = prevPitch + (curPitch - prevPitch) * alpha;
     const rawY = v.prevY + (v.y - v.prevY) * alpha;
-    const y = (Number.isFinite(rawY) ? rawY : getRoadDeckY(x, z, terrain)) + 0.065;
+    const y = (Number.isFinite(rawY) ? rawY : getRoadDeckY(x, z, terrain)) + 0.085;
     return { x, y, z, angle, pitch };
   }
 
@@ -671,7 +829,9 @@ export class TrafficRenderer {
     let garbageCount = 0;
     let motoCount = 0;
     let bikeCount = 0;
-    let svcCount = 0;
+    let fireCount = 0;
+    let policeCount = 0;
+    let ambCount = 0;
     let busCount = 0;
     let metroCount = 0;
     let hlCount = 0;
@@ -680,6 +840,7 @@ export class TrafficRenderer {
     let tailCount = 0;
     const busPalette = [0xf59e0b, 0x10b981, 0x0ea5e9];
     const bikePalette = [0xef4444, 0x0ea5e9, 0x22c55e, 0xf59e0b, 0xa855f7, 0xec4899];
+    const activeExternalIds = new Set<string>();
 
     for (const v of traffic.vehicles.values()) {
       const pose = this.getInterpolatedPose(v, terrain, alpha);
@@ -731,6 +892,31 @@ export class TrafficRenderer {
         }
       }
 
+      // Use downloaded CC0 GLB/GLTF 3D vehicle models when loaded (falls back to instanced meshes otherwise)
+      if (externalModels.hasVehicleModel(v.kind)) {
+        let entry = this.externalVehicleMeshes.get(v.id);
+        if (!entry || entry.kind !== v.kind) {
+          if (entry) {
+            this.group.remove(entry.group);
+          }
+          const cloned = externalModels.cloneVehicleModel(v.kind);
+          if (cloned) {
+            cloned.rotation.order = 'YXZ';
+            this.group.add(cloned);
+            entry = { kind: v.kind, group: cloned };
+            this.externalVehicleMeshes.set(v.id, entry);
+          }
+        }
+        if (entry) {
+          entry.group.rotation.order = 'YXZ';
+          entry.group.position.set(drawX, pose.y, drawZ);
+          entry.group.rotation.set(pose.pitch, pose.angle, 0);
+          entry.group.scale.setScalar(spawnScale);
+          activeExternalIds.add(v.id);
+          continue;
+        }
+      }
+
       if (v.kind === 'metro_train') {
         if (metroCount >= this.transitCapacity) continue;
         dummy.position.set(pose.x, pose.y + 0.08, pose.z);
@@ -753,54 +939,73 @@ export class TrafficRenderer {
         this.busWheelMesh.setMatrixAt(busCount, dummy.matrix);
         this.busBodyMesh.setColorAt(busCount, color.setHex(busPalette[v.colorIndex % busPalette.length]));
         busCount += 1;
-      } else if (v.kind === 'fire_truck' || v.kind === 'police_car' || v.kind === 'ambulance') {
-        if (svcCount >= this.svcCapacity) continue;
+      } else if (v.kind === 'fire_truck') {
+        if (fireCount >= this.svcCapacity) continue;
         dummy.position.set(pose.x, pose.y, pose.z);
         dummy.rotation.set(pose.pitch, pose.angle, 0);
-        dummy.scale.set(
-          spawnScale,
-          spawnScale * (v.kind === 'fire_truck' ? 1.18 : 0.96),
-          spawnScale * (v.kind === 'fire_truck' ? 1.12 : 0.96),
-        );
+        dummy.scale.setScalar(spawnScale);
         dummy.updateMatrix();
-        this.svcBaseMesh.setMatrixAt(svcCount, dummy.matrix);
-        this.svcTopMesh.setMatrixAt(svcCount, dummy.matrix);
-        this.svcBeaconMesh.setMatrixAt(svcCount, dummy.matrix);
-        this.svcWheelMesh.setMatrixAt(svcCount, dummy.matrix);
-
+        this.fireBodyMesh.setMatrixAt(fireCount, dummy.matrix);
+        this.fireDetailMesh.setMatrixAt(fireCount, dummy.matrix);
+        this.fireBeaconMesh.setMatrixAt(fireCount, dummy.matrix);
+        this.fireWheelMesh.setMatrixAt(fireCount, dummy.matrix);
+        this.fireBodyMesh.setColorAt(fireCount, color.setHex(0xdc2626));
+        this.fireDetailMesh.setColorAt(fireCount, color.setHex(0xe2e8f0));
+        const flash = v.emergencyIncidentId
+          ? Math.sin(elapsedSeconds * 16 + fireCount) > 0
+            ? 0xff2222
+            : 0xfef08a
+          : 0xef4444;
+        this.fireBeaconMesh.setColorAt(fireCount, color.setHex(flash));
         if (tailCount < this.vehicleCapacity * 2 + this.svcCapacity) {
           this.tailLightMesh.setMatrixAt(tailCount++, dummy.matrix);
         }
-
-        if (v.kind === 'fire_truck') {
-          this.svcBaseMesh.setColorAt(svcCount, color.setHex(0xd9443b));
-          this.svcTopMesh.setColorAt(svcCount, color.setHex(0xf2eee6));
-          const flash = v.emergencyIncidentId
-            ? Math.sin(elapsedSeconds * 14 + svcCount) > 0
-              ? 0xff2222
-              : 0xfbbf24
-            : 0xfbbf24;
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
-        } else if (v.kind === 'police_car') {
-          this.svcBaseMesh.setColorAt(svcCount, color.setHex(0x365578));
-          this.svcTopMesh.setColorAt(svcCount, color.setHex(0xf5f5f5));
-          const flash = v.emergencyIncidentId
-            ? Math.sin(elapsedSeconds * 16 + svcCount) > 0
-              ? 0xef4444
-              : 0x38bdf8
-            : 0x38bdf8;
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
-        } else {
-          this.svcBaseMesh.setColorAt(svcCount, color.setHex(0xf5f2eb));
-          this.svcTopMesh.setColorAt(svcCount, color.setHex(0xd9443b));
-          const flash = v.emergencyIncidentId
-            ? Math.sin(elapsedSeconds * 14 + svcCount) > 0
-              ? 0xf43f5e
-              : 0xf8fafc
-            : 0xf43f5e;
-          this.svcBeaconMesh.setColorAt(svcCount, color.setHex(flash));
+        fireCount += 1;
+      } else if (v.kind === 'police_car') {
+        if (policeCount >= this.svcCapacity) continue;
+        dummy.position.set(pose.x, pose.y, pose.z);
+        dummy.rotation.set(pose.pitch, pose.angle, 0);
+        dummy.scale.setScalar(spawnScale);
+        dummy.updateMatrix();
+        this.policeBaseMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeTopMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeGlassMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeBeaconLMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeBeaconRMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeWheelMesh.setMatrixAt(policeCount, dummy.matrix);
+        this.policeBaseMesh.setColorAt(policeCount, color.setHex(0x0f172a));
+        this.policeTopMesh.setColorAt(policeCount, color.setHex(0xf8fafc));
+        const flip = Math.sin(elapsedSeconds * 18 + policeCount) > 0;
+        const active = Boolean(v.emergencyIncidentId);
+        this.policeBeaconLMesh.setColorAt(policeCount, color.setHex(active && !flip ? 0xef4444 : 0x2563eb));
+        this.policeBeaconRMesh.setColorAt(policeCount, color.setHex(active && flip ? 0x2563eb : 0xef4444));
+        if (tailCount < this.vehicleCapacity * 2 + this.svcCapacity) {
+          this.tailLightMesh.setMatrixAt(tailCount++, dummy.matrix);
         }
-        svcCount += 1;
+        policeCount += 1;
+      } else if (v.kind === 'ambulance') {
+        if (ambCount >= this.svcCapacity) continue;
+        dummy.position.set(pose.x, pose.y, pose.z);
+        dummy.rotation.set(pose.pitch, pose.angle, 0);
+        dummy.scale.setScalar(spawnScale);
+        dummy.updateMatrix();
+        this.ambBodyMesh.setMatrixAt(ambCount, dummy.matrix);
+        this.ambGlassMesh.setMatrixAt(ambCount, dummy.matrix);
+        this.ambCrossMesh.setMatrixAt(ambCount, dummy.matrix);
+        this.ambBeaconMesh.setMatrixAt(ambCount, dummy.matrix);
+        this.ambWheelMesh.setMatrixAt(ambCount, dummy.matrix);
+        this.ambBodyMesh.setColorAt(ambCount, color.setHex(0xf8fafc));
+        this.ambCrossMesh.setColorAt(ambCount, color.setHex(0xe11d48));
+        const flash = v.emergencyIncidentId
+          ? Math.sin(elapsedSeconds * 15 + ambCount) > 0
+            ? 0xef4444
+            : 0xffffff
+          : 0xef4444;
+        this.ambBeaconMesh.setColorAt(ambCount, color.setHex(flash));
+        if (tailCount < this.vehicleCapacity * 2 + this.svcCapacity) {
+          this.tailLightMesh.setMatrixAt(tailCount++, dummy.matrix);
+        }
+        ambCount += 1;
       } else if (v.kind === 'truck' || v.kind === 'tanker_truck' || v.kind === 'garbage_truck') {
         if (truckCabCount >= this.vehicleCapacity) continue;
         dummy.position.set(drawX, pose.y, drawZ);
@@ -892,6 +1097,14 @@ export class TrafficRenderer {
       }
     }
 
+    // Remove external 3D vehicle meshes for despawned vehicles
+    for (const [id, entry] of this.externalVehicleMeshes) {
+      if (!activeExternalIds.has(id)) {
+        this.group.remove(entry.group);
+        this.externalVehicleMeshes.delete(id);
+      }
+    }
+
     this.carBodyMesh.count = carCount;
     this.carCabinMesh.count = carCount;
     this.carWheelMesh.count = carCount;
@@ -910,10 +1123,21 @@ export class TrafficRenderer {
     this.bikeFrameMesh.count = bikeCount;
     this.bikeWheelMesh.count = bikeCount;
     this.bikeRiderMesh.count = bikeCount;
-    this.svcBaseMesh.count = svcCount;
-    this.svcTopMesh.count = svcCount;
-    this.svcBeaconMesh.count = svcCount;
-    this.svcWheelMesh.count = svcCount;
+    this.fireBodyMesh.count = fireCount;
+    this.fireDetailMesh.count = fireCount;
+    this.fireBeaconMesh.count = fireCount;
+    this.fireWheelMesh.count = fireCount;
+    this.policeBaseMesh.count = policeCount;
+    this.policeTopMesh.count = policeCount;
+    this.policeGlassMesh.count = policeCount;
+    this.policeBeaconLMesh.count = policeCount;
+    this.policeBeaconRMesh.count = policeCount;
+    this.policeWheelMesh.count = policeCount;
+    this.ambBodyMesh.count = ambCount;
+    this.ambGlassMesh.count = ambCount;
+    this.ambCrossMesh.count = ambCount;
+    this.ambBeaconMesh.count = ambCount;
+    this.ambWheelMesh.count = ambCount;
     this.busBodyMesh.count = busCount;
     this.busGlassMesh.count = busCount;
     this.busWheelMesh.count = busCount;
@@ -974,14 +1198,36 @@ export class TrafficRenderer {
       if (this.bikeFrameMesh.instanceColor) this.bikeFrameMesh.instanceColor.needsUpdate = true;
       if (this.bikeRiderMesh.instanceColor) this.bikeRiderMesh.instanceColor.needsUpdate = true;
     }
-    if (svcCount > 0) {
-      this.svcBaseMesh.instanceMatrix.needsUpdate = true;
-      this.svcTopMesh.instanceMatrix.needsUpdate = true;
-      this.svcBeaconMesh.instanceMatrix.needsUpdate = true;
-      this.svcWheelMesh.instanceMatrix.needsUpdate = true;
-      if (this.svcBaseMesh.instanceColor) this.svcBaseMesh.instanceColor.needsUpdate = true;
-      if (this.svcTopMesh.instanceColor) this.svcTopMesh.instanceColor.needsUpdate = true;
-      if (this.svcBeaconMesh.instanceColor) this.svcBeaconMesh.instanceColor.needsUpdate = true;
+    if (fireCount > 0) {
+      this.fireBodyMesh.instanceMatrix.needsUpdate = true;
+      this.fireDetailMesh.instanceMatrix.needsUpdate = true;
+      this.fireBeaconMesh.instanceMatrix.needsUpdate = true;
+      this.fireWheelMesh.instanceMatrix.needsUpdate = true;
+      if (this.fireBodyMesh.instanceColor) this.fireBodyMesh.instanceColor.needsUpdate = true;
+      if (this.fireDetailMesh.instanceColor) this.fireDetailMesh.instanceColor.needsUpdate = true;
+      if (this.fireBeaconMesh.instanceColor) this.fireBeaconMesh.instanceColor.needsUpdate = true;
+    }
+    if (policeCount > 0) {
+      this.policeBaseMesh.instanceMatrix.needsUpdate = true;
+      this.policeTopMesh.instanceMatrix.needsUpdate = true;
+      this.policeGlassMesh.instanceMatrix.needsUpdate = true;
+      this.policeBeaconLMesh.instanceMatrix.needsUpdate = true;
+      this.policeBeaconRMesh.instanceMatrix.needsUpdate = true;
+      this.policeWheelMesh.instanceMatrix.needsUpdate = true;
+      if (this.policeBaseMesh.instanceColor) this.policeBaseMesh.instanceColor.needsUpdate = true;
+      if (this.policeTopMesh.instanceColor) this.policeTopMesh.instanceColor.needsUpdate = true;
+      if (this.policeBeaconLMesh.instanceColor) this.policeBeaconLMesh.instanceColor.needsUpdate = true;
+      if (this.policeBeaconRMesh.instanceColor) this.policeBeaconRMesh.instanceColor.needsUpdate = true;
+    }
+    if (ambCount > 0) {
+      this.ambBodyMesh.instanceMatrix.needsUpdate = true;
+      this.ambGlassMesh.instanceMatrix.needsUpdate = true;
+      this.ambCrossMesh.instanceMatrix.needsUpdate = true;
+      this.ambBeaconMesh.instanceMatrix.needsUpdate = true;
+      this.ambWheelMesh.instanceMatrix.needsUpdate = true;
+      if (this.ambBodyMesh.instanceColor) this.ambBodyMesh.instanceColor.needsUpdate = true;
+      if (this.ambCrossMesh.instanceColor) this.ambCrossMesh.instanceColor.needsUpdate = true;
+      if (this.ambBeaconMesh.instanceColor) this.ambBeaconMesh.instanceColor.needsUpdate = true;
     }
     if (busCount > 0) {
       this.busBodyMesh.instanceMatrix.needsUpdate = true;
@@ -1008,10 +1254,14 @@ export class TrafficRenderer {
         dummy.updateMatrix();
         this.signalPoleMesh.setMatrixAt(sigCount, dummy.matrix);
 
-        // Position light bulb right on the front face of the cantilevered signal housing
+        // Position light bulb right on the driver-facing side of the cantilevered signal housing
         const sinA = Math.sin(arm.angle);
         const cosA = Math.cos(arm.angle);
-        dummy.position.set(arm.x + sinA * 1.48, groundY + 3.68, arm.z + cosA * 1.48);
+        dummy.position.set(
+          arm.x + cosA * 1.48 - sinA * 0.2,
+          groundY + 3.68,
+          arm.z - sinA * 1.48 - cosA * 0.2,
+        );
         dummy.updateMatrix();
         this.signalLightMesh.setMatrixAt(sigCount, dummy.matrix);
 
@@ -1055,9 +1305,18 @@ export class TrafficRenderer {
     this.bikeFrameGeo.dispose();
     this.bikeWheelGeo.dispose();
     this.bikeRiderGeo.dispose();
-    this.svcBaseGeo.dispose();
-    this.svcTopGeo.dispose();
-    this.svcBeaconGeo.dispose();
+    this.fireBodyGeo.dispose();
+    this.fireDetailGeo.dispose();
+    this.fireBeaconGeo.dispose();
+    this.policeBaseGeo.dispose();
+    this.policeTopGeo.dispose();
+    this.policeGlassGeo.dispose();
+    this.policeBeaconLGeo.dispose();
+    this.policeBeaconRGeo.dispose();
+    this.ambBodyGeo.dispose();
+    this.ambGlassGeo.dispose();
+    this.ambCrossGeo.dispose();
+    this.ambBeaconGeo.dispose();
     this.busBodyGeo.dispose();
     this.busGlassGeo.dispose();
     this.busWheelGeo.dispose();
@@ -1078,6 +1337,10 @@ export class TrafficRenderer {
     this.tankerMat.dispose();
     this.taxiSignMat.dispose();
     this.svcTopMat.dispose();
+    this.policeGlossMat.dispose();
+    this.policeWhiteMat.dispose();
+    this.ambWhiteMat.dispose();
+    this.ambRedMat.dispose();
     this.metroStripeMat.dispose();
     this.signalLightMat.dispose();
     this.tailLightMat.dispose();
@@ -1103,10 +1366,33 @@ export class TrafficRenderer {
     this.bikeRiderMesh.dispose();
     this.singleHeadlightMesh.dispose();
     this.headlampMesh.dispose();
-    this.svcBaseMesh.dispose();
-    this.svcTopMesh.dispose();
-    this.svcBeaconMesh.dispose();
-    this.svcWheelMesh.dispose();
+    this.fireBodyGeo.dispose();
+    this.fireDetailGeo.dispose();
+    this.fireBeaconGeo.dispose();
+    this.policeBaseGeo.dispose();
+    this.policeTopGeo.dispose();
+    this.policeGlassGeo.dispose();
+    this.policeBeaconLGeo.dispose();
+    this.policeBeaconRGeo.dispose();
+    this.ambBodyGeo.dispose();
+    this.ambGlassGeo.dispose();
+    this.ambCrossGeo.dispose();
+    this.ambBeaconGeo.dispose();
+    this.fireBodyMesh.dispose();
+    this.fireDetailMesh.dispose();
+    this.fireBeaconMesh.dispose();
+    this.fireWheelMesh.dispose();
+    this.policeBaseMesh.dispose();
+    this.policeTopMesh.dispose();
+    this.policeGlassMesh.dispose();
+    this.policeBeaconLMesh.dispose();
+    this.policeBeaconRMesh.dispose();
+    this.policeWheelMesh.dispose();
+    this.ambBodyMesh.dispose();
+    this.ambGlassMesh.dispose();
+    this.ambCrossMesh.dispose();
+    this.ambBeaconMesh.dispose();
+    this.ambWheelMesh.dispose();
     this.busBodyMesh.dispose();
     this.busGlassMesh.dispose();
     this.busWheelMesh.dispose();
@@ -1115,6 +1401,10 @@ export class TrafficRenderer {
     this.metroStripeMesh.dispose();
     this.tailLightMesh.dispose();
     this.headlightMesh.dispose();
+    for (const entry of this.externalVehicleMeshes.values()) {
+      this.group.remove(entry.group);
+    }
+    this.externalVehicleMeshes.clear();
     this.signalPoleMesh.dispose();
     this.signalLightMesh.dispose();
   }

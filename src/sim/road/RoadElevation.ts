@@ -1,7 +1,7 @@
 import type { TerrainData } from '../TerrainData';
 import { evalQuadBezier } from './BezierMath';
 import type { RoadGraph } from './RoadGraph';
-import type { RoadSegment, RoadType, Vec2 } from './RoadTypes';
+import { BRIDGE_STYLE_SPECS, ROAD_SPECS, type RoadSegment, type RoadType, type Vec2 } from './RoadTypes';
 
 export const GROUND_DECK_OFFSET = 0.24;
 export const WATER_BRIDGE_CLEARANCE = 2.2;
@@ -33,10 +33,16 @@ export function isTunnelRoadType(type: RoadType): boolean {
 
 export function getGroundRoadDeckY(x: number, z: number, terrain: TerrainData): number {
   const h = terrain.getHeightAt(x, z);
-  if (h < terrain.waterLevel + 0.25) {
-    return terrain.waterLevel + WATER_BRIDGE_CLEARANCE;
+  const landY = h + GROUND_DECK_OFFSET;
+  const waterY = terrain.waterLevel + WATER_BRIDGE_CLEARANCE;
+  if (h <= terrain.waterLevel - 0.25) {
+    return waterY;
   }
-  return h + GROUND_DECK_OFFSET;
+  if (h < terrain.waterLevel + 0.45) {
+    const u = smoothstep((h - (terrain.waterLevel - 0.25)) / 0.7);
+    return waterY + (landY - waterY) * u;
+  }
+  return landY;
 }
 
 export function getElevatedDeckY(x: number, z: number, terrain: TerrainData): number {
@@ -110,6 +116,8 @@ export function getPreviewPointY(
 
 export interface AutoRoadSpanInfo {
   crossesWater: boolean;
+  deepWater: boolean;
+  waterSamples: number;
   crossesValley: boolean;
   maxDip: number;
 }
@@ -123,6 +131,8 @@ export function analyzeAutoRoadSpan(
   terrain: TerrainData,
 ): AutoRoadSpanInfo {
   let crossesWater = false;
+  let deepWater = false;
+  let waterSamples = 0;
   let maxDip = 0;
   for (let i = 1; i <= 9; i++) {
     const t = i / 10;
@@ -130,6 +140,10 @@ export function analyzeAutoRoadSpan(
     const h = terrain.getHeightAt(pt.x, pt.z);
     if (h < terrain.waterLevel + 0.25) {
       crossesWater = true;
+      waterSamples += 1;
+      if (h < terrain.waterLevel - 0.35) {
+        deepWater = true;
+      }
     }
     const chordY = startY + (endY - startY) * smoothstep(t);
     const dip = chordY - (h + GROUND_DECK_OFFSET);
@@ -139,9 +153,54 @@ export function analyzeAutoRoadSpan(
   }
   return {
     crossesWater,
+    deepWater,
+    waterSamples,
     crossesValley: maxDip > 1.75,
     maxDip,
   };
+}
+
+/**
+ * Returns the normalized endpoint margin [0..0.24] reserved for an intersection hub
+ * so bridge decks finish descending to ground level before the junction setback.
+ */
+export function getEndpointLandingMarginFrac(
+  nodeId: string,
+  segLength: number,
+  roads: RoadGraph,
+): number {
+  const connected = roads.getConnectedSegments(nodeId);
+  if (connected.length < 2) return 0;
+  let maxHalf = 0;
+  for (const s of connected) {
+    maxHalf = Math.max(maxHalf, ROAD_SPECS[s.type].totalWidth * 0.5);
+  }
+  const setback = connected.length === 2 ? Math.min(4.8, maxHalf * 0.85) : maxHalf * 1.45;
+  return Math.min(0.24, setback / Math.max(16, segLength));
+}
+
+/**
+ * Trapezoidal bridge elevation profile: climbs smoothly from ground level at both approaches
+ * (after any intersection landing margin) to maintain a wide, flat full-height elevated deck
+ * across the central waterway.
+ */
+function bridgeDeckProfile(
+  t: number,
+  length: number,
+  extraH: number,
+  startMargin = 0,
+  endMargin = 0,
+): number {
+  const ct = Math.max(0, Math.min(1, t));
+  const uStart = Math.max(0, Math.min(0.26, startMargin));
+  const uEnd = Math.max(uStart + 0.25, Math.min(1, 1 - Math.max(0, Math.min(0.26, endMargin))));
+  if (ct <= uStart || ct >= uEnd) return 0;
+  const usable = uEnd - uStart;
+  const u = (ct - uStart) / usable;
+  const rampFrac = Math.min(0.32, Math.max(0.16, (9.0 + extraH * 1.35) / Math.max(24, length * usable)));
+  if (u < rampFrac) return smoothstep(u / rampFrac);
+  if (u > 1 - rampFrac) return smoothstep((1 - u) / rampFrac);
+  return 1.0;
 }
 
 export function computeAutoRoadDeckY(
@@ -156,6 +215,8 @@ export function computeAutoRoadDeckY(
   terrain: TerrainData,
   spanInfo?: AutoRoadSpanInfo,
   bridgeHeightOffset = 0,
+  startMargin = 0,
+  endMargin = 0,
 ): number {
   const clampedT = Math.max(0, Math.min(1, t));
   const chordY = startY + (endY - startY) * smoothstep(clampedT);
@@ -170,13 +231,21 @@ export function computeAutoRoadDeckY(
   const span = spanInfo ?? analyzeAutoRoadSpan(p0, p1, p2, startY, endY, terrain);
 
   if (span.crossesWater) {
+    const isRealBridge = span.deepWater || span.waterSamples >= 3 || length >= 28;
+    if (!isRealBridge) {
+      // Shallow shoreline graze on a short coastal road: keep a smooth low causeway instead of a 4.8m roller-coaster hump
+      const causewayFloor = terrain.waterLevel + 1.15 + extraH * arch;
+      const surfaceBlend = chordY + (Math.max(terrainDeckY, causewayFloor) - chordY) * edgeT;
+      return Math.max(chordY, surfaceBlend);
+    }
     const baseClear = length >= 36 ? 6.8 : 4.8;
     const clearance = baseClear + extraH;
     const archTarget = Math.max(
       chordY + Math.max(length >= 36 ? 2.0 : 1.0, extraH * 0.85),
       terrain.waterLevel + clearance,
     );
-    const bridgeY = chordY + Math.max(0, archTarget - chordY) * arch;
+    const profile = bridgeDeckProfile(clampedT, length, extraH, startMargin, endMargin);
+    const bridgeY = chordY + Math.max(0, archTarget - chordY) * profile;
     const clampedSurface = Math.max(
       groundH < terrain.waterLevel + 0.25 ? terrain.waterLevel + WATER_BRIDGE_CLEARANCE : terrainDeckY,
       terrainDeckY,
@@ -235,7 +304,12 @@ export function getSegmentBridgeClearance(
           terrain,
         );
   const liveSeaY = terrain.waterLevel + tideOffset;
-  return Math.max(0.2, Math.round((refDeckY - BRIDGE_GIRDER_DEPTH - liveSeaY) * 10) / 10);
+  const physicalClearance = Math.max(0.2, Math.round((refDeckY - BRIDGE_GIRDER_DEPTH - liveSeaY) * 10) / 10);
+  // Bascule drawbridges open their twin leaves automatically for approaching ships
+  if (seg.bridgeStyle === 'bascule') {
+    return Math.max(12.0, physicalClearance);
+  }
+  return physicalClearance;
 }
 
 export function getSegmentSampleY(
@@ -249,6 +323,9 @@ export function getSegmentSampleY(
     const startY = getNodeDeckY(seg.startNodeId, roads, terrain);
     const endY = getNodeDeckY(seg.endNodeId, roads, terrain);
     const curve = roads.getSegmentCurve(seg);
+    const styleBonus = seg.bridgeStyle ? BRIDGE_STYLE_SPECS[seg.bridgeStyle].clearanceBonusM : 0;
+    const startMargin = getEndpointLandingMarginFrac(seg.startNodeId, seg.length, roads);
+    const endMargin = getEndpointLandingMarginFrac(seg.endNodeId, seg.length, roads);
     return computeAutoRoadDeckY(
       curve.p0,
       curve.p1,
@@ -260,21 +337,26 @@ export function getSegmentSampleY(
       endY,
       terrain,
       undefined,
-      seg.bridgeHeightOffset ?? 0,
+      (seg.bridgeHeightOffset ?? 0) + styleBonus,
+      startMargin,
+      endMargin,
     );
   }
   if (seg.type === 'metro_track') {
     return getMetroDeckY(pt.x, pt.z, terrain);
   }
   if (seg.type === 'road_bridge') {
-    const extraH = Math.max(0, Math.min(10, seg.bridgeHeightOffset ?? 0));
+    const styleBonus = seg.bridgeStyle ? BRIDGE_STYLE_SPECS[seg.bridgeStyle].clearanceBonusM : 0;
+    const extraH = Math.max(0, Math.min(12, (seg.bridgeHeightOffset ?? 0) + styleBonus));
     const baseY = getGroundRoadDeckY(pt.x, pt.z, terrain);
     const archY = Math.max(
       terrain.getHeightAt(pt.x, pt.z) + 0.5,
       terrain.waterLevel + LANDMARK_BRIDGE_CLEARANCE + extraH,
     );
-    const archFactor = Math.sin(Math.max(0, Math.min(1, t)) * Math.PI);
-    return baseY + Math.max(0, archY - baseY) * (archFactor * archFactor);
+    const startMargin = getEndpointLandingMarginFrac(seg.startNodeId, seg.length, roads);
+    const endMargin = getEndpointLandingMarginFrac(seg.endNodeId, seg.length, roads);
+    const profile = bridgeDeckProfile(t, seg.length, extraH, startMargin, endMargin);
+    return baseY + Math.max(0, archY - baseY) * profile;
   }
   if (seg.type === 'road_mountain_tunnel') {
     const startNode = roads.nodes.get(seg.startNodeId);
@@ -372,12 +454,12 @@ export function getRoadDeckSampleY(
   if (seg.type === 'road_2lane' || seg.type === 'road_4lane') {
     const leftH = terrain.getHeightAt(pt.x - rx * sideHalfWidth, pt.z - rz * sideHalfWidth);
     const rightH = terrain.getHeightAt(pt.x + rx * sideHalfWidth, pt.z + rz * sideHalfWidth);
-    const sideClearY = Math.max(leftH, rightH) + 0.12;
+    const sideClearY = Math.max(leftH, rightH) + 0.18;
     if (sideClearY > y) {
       const dStart = t * seg.length;
       const dEnd = (1 - t) * seg.length;
-      const edgeFade = Math.min(1, dStart / 4.0, dEnd / 4.0);
-      const lift = Math.min(0.45, sideClearY - y) * smoothstep(edgeFade);
+      const edgeFade = Math.max(0.35, Math.min(1, dStart / 4.0, dEnd / 4.0));
+      const lift = Math.min(1.15, sideClearY - y) * smoothstep(edgeFade);
       y += lift;
     }
   }

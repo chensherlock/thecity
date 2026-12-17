@@ -68,16 +68,16 @@ export class LightingRig {
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 360;
+    this.sunLight.shadow.camera.near = 30;
+    this.sunLight.shadow.camera.far = 310;
 
-    const frustum = 115;
+    const frustum = 95;
     this.sunLight.shadow.camera.left = -frustum;
     this.sunLight.shadow.camera.right = frustum;
     this.sunLight.shadow.camera.top = frustum;
     this.sunLight.shadow.camera.bottom = -frustum;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.04;
+    this.sunLight.shadow.bias = -0.00025;
+    this.sunLight.shadow.normalBias = 0.025;
 
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
@@ -204,7 +204,7 @@ export class LightingRig {
         this.tmpFog.lerp(mistCol, mistBlend);
       }
 
-      fogDensity = (hdrEnabled && nightFactor > 0.5 ? 0.0016 : 0.002) + weather.fogFactor * 0.0034;
+      fogDensity = (hdrEnabled && nightFactor > 0.5 ? 0.0016 : 0.002) + weather.fogFactor * 0.0018;
 
       if (weather.lightningFlash > 0.01) {
         this.tmpSky.lerp(this.cWhite, weather.lightningFlash * 0.48);

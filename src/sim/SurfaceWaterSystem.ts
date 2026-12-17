@@ -52,6 +52,31 @@ export class SurfaceWaterSystem {
     this.flowZ = new Float32Array(total);
   }
 
+  public saveState() {
+    return {
+      maxDepth: this.maxDepth,
+      totalVolume: this.totalVolume,
+      wetness: this.wetness,
+      tunnelWaterDepth: Array.from(this.tunnelWaterDepth.entries()),
+      waterDepth: Array.from(this.waterDepth),
+      flowX: Array.from(this.flowX),
+      flowZ: Array.from(this.flowZ),
+    };
+  }
+
+  public loadState(saved: ReturnType<SurfaceWaterSystem['saveState']>): void {
+    const data = saved;
+    this.maxDepth = data.maxDepth;
+    this.totalVolume = data.totalVolume;
+    this.wetness = data.wetness;
+    this.tunnelWaterDepth.clear();
+    for (const [id, value] of data.tunnelWaterDepth) this.tunnelWaterDepth.set(id, value);
+    this.waterDepth.set(data.waterDepth);
+    this.flowX.set(data.flowX);
+    this.flowZ.set(data.flowZ);
+    this.version += 1;
+  }
+
   public reset(terrain?: TerrainData): void {
     this.waterDepth.fill(0);
     this.nextDepth.fill(0);

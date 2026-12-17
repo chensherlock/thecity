@@ -130,6 +130,67 @@ export class WeatherSystem {
   private tidalTime = 0;
   private rng = 8191;
 
+  public saveState() {
+    return {
+      mode: this.mode,
+      current: this.current,
+      next: this.next,
+      transition: this.transition,
+      rainIntensity: this.rainIntensity,
+      cloudCover: this.cloudCover,
+      fogFactor: this.fogFactor,
+      windStrength: this.windStrength,
+      lightningFlash: this.lightningFlash,
+      snowIntensity: this.snowIntensity,
+      hailIntensity: this.hailIntensity,
+      rainbowFactor: this.rainbowFactor,
+      windParticles: this.windParticles,
+      heatHaze: this.heatHaze,
+      snowAccumulation: this.snowAccumulation,
+      tideOffset: this.tideOffset,
+      tideLevel: this.tideLevel,
+      tideLabel: this.tideLabel,
+      stormSurge: this.stormSurge,
+      stormSurgeTarget: this.stormSurgeTarget,
+      seqIdx: this.seqIdx,
+      cycleTimer: this.cycleTimer,
+      lightningCooldown: this.lightningCooldown,
+      pendingThunder: this.pendingThunder,
+      tidalTime: this.tidalTime,
+      rng: this.rng,
+    };
+  }
+
+  public loadState(saved: ReturnType<WeatherSystem['saveState']>): void {
+    const data = saved;
+    this.mode = data.mode;
+    this.current = data.current;
+    this.next = data.next;
+    this.transition = data.transition;
+    this.rainIntensity = data.rainIntensity;
+    this.cloudCover = data.cloudCover;
+    this.fogFactor = data.fogFactor;
+    this.windStrength = data.windStrength;
+    this.lightningFlash = data.lightningFlash;
+    this.snowIntensity = data.snowIntensity;
+    this.hailIntensity = data.hailIntensity;
+    this.rainbowFactor = data.rainbowFactor;
+    this.windParticles = data.windParticles;
+    this.heatHaze = data.heatHaze;
+    this.snowAccumulation = data.snowAccumulation;
+    this.tideOffset = data.tideOffset;
+    this.tideLevel = data.tideLevel;
+    this.tideLabel = data.tideLabel;
+    this.stormSurge = data.stormSurge;
+    this.stormSurgeTarget = data.stormSurgeTarget;
+    this.seqIdx = data.seqIdx;
+    this.cycleTimer = data.cycleTimer;
+    this.lightningCooldown = data.lightningCooldown;
+    this.pendingThunder = data.pendingThunder;
+    this.tidalTime = data.tidalTime;
+    this.rng = data.rng;
+  }
+
   private rand(): number {
     this.rng = (this.rng * 1664525 + 1013904223) >>> 0;
     return this.rng / 4294967296;

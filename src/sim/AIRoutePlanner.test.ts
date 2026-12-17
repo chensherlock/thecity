@@ -80,6 +80,8 @@ describe('AI Mayor startup reliability & smart road route suggestions', () => {
     );
 
     expect(suggestions.length).toBeGreaterThanOrEqual(2);
+    // Tunnels are disabled: suggestions must only propose surface detour / multi-segment routes
+    expect(suggestions.every((s) => s.kind !== 'mountain_tunnel' && s.kind !== 'underground_tunnel')).toBe(true);
     // Ensure different routes report distinct costs & lengths
     const costs = new Set(suggestions.map((s) => s.totalCost));
     expect(costs.size).toBeGreaterThanOrEqual(2);

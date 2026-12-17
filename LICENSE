@@ -1,0 +1,103 @@
+MIT License
+
+Copyright (c) 2026 TheCity Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+THIRD-PARTY 3D MODELS, MAP DATA, AND OPEN-SOURCE ATTRIBUTIONS
+================================================================================
+
+The MIT License above applies to the original source code of this project.
+Third-party 3D models, textures, geographic map tiles, geocoding services,
+and elevation datasets referenced or bundled by this project remain subject
+to their respective licenses and terms of use listed below.
+
+--------------------------------------------------------------------------------
+1. Third-Party 3D Models & Textures
+--------------------------------------------------------------------------------
+
+1.1 KayKit - City Builder Bits 1.0
+    Author:  Kay Lousberg (KayKit)
+    Source:  https://github.com/KayKit-Game-Assets/KayKit-City-Builder-Bits-1.0
+    License: CC0 1.0 Universal (Public Domain)
+    Files:   public/models/kaykit/*
+
+1.2 Kenney - 3D Asset Packs & Starter Kits
+    Packs:   City Kit (Commercial), City Kit (Industrial), City Kit (Suburban),
+             Car Kit, Watercraft Pack, Train Kit, Mini-Characters, Space Kit,
+             Lava/Nature Assets, Starter Kit City Builder, Starter Kit Racing
+    Author:  Kenney (https://kenney.nl)
+    Source:  https://kenney.nl/assets
+             https://github.com/KenneyNL/Starter-Kit-City-Builder
+             https://github.com/KenneyNL/Starter-Kit-Racing
+             https://github.com/shorepine/kenney
+    License: CC0 1.0 Universal (Public Domain)
+    Files:   public/models/kenney/*
+
+1.3 Open-Source Aircraft & Helicopter 3D Models
+    - Commercial Airliners (A320_nologo.glb, B787_nologo.glb):
+      Source: https://github.com/amvlab/aircraft-models
+    - Helicopter (helicopter.glb / AW101):
+      Source: https://github.com/srcejon/sdrangel-3d-models
+    Files:   public/models/aircraft/*
+    Note:    Subject to the respective open-source licenses of each upstream
+             repository.
+
+--------------------------------------------------------------------------------
+2. Third-Party Map Tiles, Geocoding & Elevation (DEM) Data Sources
+--------------------------------------------------------------------------------
+
+2.1 AWS Open Data - Terrain Tiles (Mapzen Terrarium DEM)
+    Service: https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png
+    Info:    https://registry.opendata.aws/terrain-tiles/
+    Usage:   Real-world terrain heightmap import (src/engine/RealWorldMapClient.ts)
+    License: Compiled from public-domain and open elevation datasets (including
+             USGS 3DEP, SRTM, ETOPO1, GMTED, ArcticDEM, EU-DEM, and others).
+             See Mapzen Terrain Tiles attribution documentation:
+             https://github.com/tilezen/joerd/blob/master/docs/attribution.md
+
+2.2 OpenStreetMap & Nominatim Geocoding / Overpass Data Format
+    Service: https://nominatim.openstreetmap.org/
+    Info:    https://www.openstreetmap.org/copyright
+    Usage:   City name search & reverse geocoding (src/engine/RealWorldMapClient.ts),
+             OSM/Overpass data parsing (src/sim/realworld/OsmParser.ts)
+    License: Data © OpenStreetMap contributors, available under the Open Data
+             Commons Open Database License (ODbL 1.0):
+             https://opendatacommons.org/licenses/odbl/
+
+2.3 Esri ArcGIS Online Basemap Tiles (World Imagery & World Topographic Map)
+    Service: https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}
+             https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}
+    Usage:   Interactive world map location picker (src/ui/WorldMapPicker.tsx)
+    License: Map tiles © Esri, Maxar, Earthstar Geographics, and the GIS User
+             Community. Usage is subject to Esri Master License Agreement /
+             ArcGIS Online Terms of Use and attribution requirements:
+             https://www.esri.com/en-us/legal/terms/full-master-agreement
+
+--------------------------------------------------------------------------------
+3. Key Open-Source Runtime Libraries
+--------------------------------------------------------------------------------
+
+- Three.js (https://threejs.org/) - MIT License
+- React & React DOM (https://react.dev/) - MIT License
+- Zustand (https://github.com/pmndrs/zustand) - MIT License
+- Lucide React (https://lucide.dev/) - ISC License
+- Tailwind CSS (https://tailwindcss.com/) - MIT License
+- Vite (https://vite.dev/) - MIT License

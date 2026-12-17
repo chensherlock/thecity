@@ -1,0 +1,33 @@
+3D Models & Map Data License Notice
+(See also the root LICENSE file for full project and third-party attributions.)
+
+1. KayKit - City Builder Bits 1.0
+   Source: https://github.com/KayKit-Game-Assets/KayKit-City-Builder-Bits-1.0
+   Author: Kay Lousberg (KayKit)
+   License: CC0 1.0 Universal (Public Domain)
+   Files: public/models/kaykit/*
+
+2. Kenney - Starter Kits & 3D Asset Packs
+   (City Kit Commercial, City Kit Industrial, City Kit Suburban, Car Kit, Watercraft Pack,
+    Train Kit, Mini-Characters, Space Kit, Lava/Nature Assets, Starter Kit City Builder,
+    Starter Kit Racing)
+   Source: https://kenney.nl/assets
+           https://github.com/KenneyNL/Starter-Kit-City-Builder
+           https://github.com/KenneyNL/Starter-Kit-Racing
+           https://github.com/shorepine/kenney
+   Author: Kenney (https://kenney.nl)
+   License: CC0 1.0 Universal (Public Domain)
+   Files: public/models/kenney/*
+
+3. Open-Source Aircraft & Helicopter GLB Models
+   - Commercial Airliners (A320_nologo.glb, B787_nologo.glb): https://github.com/amvlab/aircraft-models
+   - Helicopter (helicopter.glb / AW101): https://github.com/srcejon/sdrangel-3d-models
+   Files: public/models/aircraft/*
+
+4. External Map Tiles, Geocoding & Elevation (DEM) Data Sources
+   - AWS Open Data Terrain Tiles (Mapzen Terrarium DEM):
+     https://registry.opendata.aws/terrain-tiles/
+   - OpenStreetMap / Nominatim Geocoding (© OpenStreetMap contributors, ODbL 1.0):
+     https://www.openstreetmap.org/copyright
+   - Esri ArcGIS Online Basemaps (World_Imagery & World_Topo_Map, © Esri & contributors):
+     https://server.arcgisonline.com/ArcGIS/rest/services/

@@ -27,7 +27,9 @@ export interface Lot {
   buildingId: string | null;
 }
 
-export type BuildingLevel = 1 | 2 | 3 | 4;
+export const RESIDENTS_PER_JOB = 1.45;
+
+export type BuildingLevel = 1 | 2 | 3 | 4 | 5;
 
 export interface Building {
   id: string;
@@ -44,6 +46,10 @@ export interface Building {
   progress: number;
   ageTicks: number;
   residents: number;
+  /** Fractional residential occupancy retained between migration updates. */
+  occupancy?: number;
+  declineTicks?: number;
+  abandoned?: boolean;
   jobs: number;
 }
 
@@ -86,6 +92,14 @@ export const BUILDING_STYLE_NAMES: Record<
       '新裝飾皇冠摩天樓',
       '未來螺旋生態高塔',
     ],
+    5: [
+      '星際雲霄超級住宅塔',
+      '雙峰天際空中官邸',
+      '翡翠天空生態巨塔',
+      '黃金皇冠百層地標宅',
+      '鑽石螺旋全景超高塔',
+      '極光玻璃巨型雲端城',
+    ],
   },
   commercial: {
     1: [
@@ -119,6 +133,14 @@ export const BUILDING_STYLE_NAMES: Record<
       '雙翼空中走廊總部',
       '環球企業總部巨塔',
       '天穹觀景訊號摩天樓',
+    ],
+    5: [
+      '雲端哈里發超級摩天塔',
+      '雙子星天橋金融巨塔',
+      '千禧鑽石尖頂世貿中心',
+      '環球天際觀景總部大廈',
+      '黃金帝國超高層總部',
+      '天穹極光國際地標巨塔',
     ],
   },
   industrial: {
@@ -154,6 +176,14 @@ export const BUILDING_STYLE_NAMES: Record<
       '晶圓奈米無塵摩天廠',
       '生態循環工業生態塔',
     ],
+    5: [
+      '超導量子垂直製造巨塔',
+      '次世代核融合能源高塔',
+      '立體星艦自動化物流塔',
+      '重工航太超大型總裝塔',
+      '奈米光刻無塵超高園區',
+      '零碳垂直循環生態巨廠',
+    ],
   },
 };
 
@@ -171,13 +201,16 @@ export function getBuildingStats(
   level: BuildingLevel,
 ): { residents: number; jobs: number } {
   if (zone === 'residential') {
-    const residents = level === 1 ? 6 : level === 2 ? 16 : level === 3 ? 34 : 72;
+    const residents =
+      level === 1 ? 6 : level === 2 ? 16 : level === 3 ? 34 : level === 4 ? 72 : 165;
     return { residents, jobs: 0 };
   }
   if (zone === 'commercial') {
-    const jobs = level === 1 ? 5 : level === 2 ? 13 : level === 3 ? 26 : 58;
+    const jobs =
+      level === 1 ? 5 : level === 2 ? 13 : level === 3 ? 26 : level === 4 ? 58 : 135;
     return { residents: 0, jobs };
   }
-  const jobs = level === 1 ? 7 : level === 2 ? 16 : level === 3 ? 30 : 62;
+  const jobs =
+    level === 1 ? 7 : level === 2 ? 16 : level === 3 ? 30 : level === 4 ? 62 : 140;
   return { residents: 0, jobs };
 }

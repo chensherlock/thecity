@@ -207,12 +207,14 @@ export class CityAIAgent {
         this.pushLog(world, 'utility', '興建大型淨水場大幅提升全市供水');
         return true;
       }
-      if (this.tryPlaceServiceNearCity(world, 'water', effectiveUtilityBudget, false, anchor)) {
-        this.pushLog(world, 'utility', '興建水塔以穩定供水負載');
+      if (
+        this.tryPlaceServiceNearCity(world, 'moisture_collector', effectiveUtilityBudget, false, anchor)
+      ) {
+        this.pushLog(world, 'utility', '興建水分收集器自空氣取水補充供水');
         return true;
       }
       if (this.tryPlaceServiceNearCity(world, 'water_well', effectiveUtilityBudget, false, anchor)) {
-        this.pushLog(world, 'utility', '開鑿水井補充區域供水');
+        this.pushLog(world, 'utility', '開鑿地下水井補充區域供水');
         return true;
       }
     }
@@ -280,8 +282,9 @@ export class CityAIAgent {
       }
     }
 
-    // 8) Fallback: expand roads proactively if budget allows
-    if (effectiveBuildBudget >= 900 && world.roads.segments.size < 45) {
+    // 8) Fallback: expand roads proactively across the full map without a low hardcoded cap
+    const maxAutoRoads = Math.max(80, Math.round(world.terrain.size * 0.45));
+    if (effectiveBuildBudget >= 900 && world.roads.segments.size < maxAutoRoads) {
       if (this.tryExpandRoadNetwork(world, effectiveBuildBudget)) {
         return true;
       }
@@ -317,14 +320,21 @@ export class CityAIAgent {
       world.emergency.dispatchPending(world);
 
       for (const inc of world.emergency.incidents.values()) {
-        if (inc.status !== 'reported') continue;
+        const needsDedicatedMedical =
+          inc.kind === 'accident' &&
+          this.countServices(world, 'clinic') + this.countServices(world, 'hospital') === 0;
+        const needsAccidentPolice =
+          inc.kind === 'accident' && this.countServices(world, 'police') === 0;
+        if (inc.status !== 'reported' && !needsDedicatedMedical && !needsAccidentPolice) continue;
         const candidates: ServiceType[] =
           inc.kind === 'fire'
             ? ['fire']
             : inc.kind === 'accident'
-              ? world.population >= 60 && budget >= SERVICE_SPECS.hospital.cost
-                ? ['hospital', 'clinic']
-                : ['clinic', 'hospital']
+              ? needsDedicatedMedical
+                ? world.population >= 60 && budget >= SERVICE_SPECS.hospital.cost
+                  ? ['hospital', 'clinic']
+                  : ['clinic', 'hospital']
+                : ['police']
               : ['police'];
 
         for (const svcType of candidates) {
@@ -337,7 +347,9 @@ export class CityAIAgent {
               inc.kind === 'fire'
                 ? '緊急興建消防局並派遣消防車搶救火災'
                 : inc.kind === 'accident'
-                  ? `緊急興建${SERVICE_SPECS[svcType].label}並派遣救護車支援`
+                  ? svcType === 'police'
+                    ? '緊急興建警察局並派遣警車至車禍現場指揮交通'
+                    : `緊急興建${SERVICE_SPECS[svcType].label}並派遣救護車載運傷患`
                   : '緊急興建警察局並派遣警車處理治安事件';
             this.pushLog(world, 'civic', actionMsg);
             return true;
@@ -484,6 +496,15 @@ export class CityAIAgent {
     return false;
   }
 
+  private isTooCloseToVolcano(
+    world: WorldState,
+    x: number,
+    z: number,
+    extraMargin = 0,
+  ): boolean {
+    return world.terrain.isInVolcanoNoBuildZone(x, z, extraMargin + 4);
+  }
+
   private tryPlaceServiceNearCity(
     world: WorldState,
     type: ServiceType,
@@ -526,6 +547,7 @@ export class CityAIAgent {
         for (let k = 0; k < 8; k++) {
           const ang = (k * Math.PI) / 4 + a * 0.2;
           const pos = { x: anchor.x + Math.cos(ang) * r, z: anchor.z + Math.sin(ang) * r };
+          if (this.isTooCloseToVolcano(world, pos.x, pos.z, spec.size * 0.5)) continue;
           const check = world.services.validatePlacement(
             pos,
             type,
@@ -594,6 +616,7 @@ export class CityAIAgent {
         const cx = Math.cos(ang) * r;
         const cz = Math.sin(ang) * r;
         if (Math.abs(cx) > bound || Math.abs(cz) > bound) continue;
+        if (this.isTooCloseToVolcano(world, cx, cz, 12)) continue;
         if (!world.terrain.isBuildable(cx, cz)) continue;
         const slope = world.terrain.getSlopeAt(cx, cz);
         centers.push({ x: cx, z: cz, score: -slope * 120 - r * 0.25 });
@@ -634,6 +657,7 @@ export class CityAIAgent {
       for (let z = -bound; z <= bound; z += 14) {
         for (let x = -bound; x <= bound; x += 14) {
           if (world.terrain.getHeightAt(x, z) >= world.terrain.waterLevel + 0.45) {
+            if (this.isTooCloseToVolcano(world, x, z, 12)) continue;
             const d = Math.hypot(x, z);
             if (d < bestDist) {
               bestDist = d;
@@ -799,13 +823,31 @@ export class CityAIAgent {
     });
     if (groundNodes.length === 0) return false;
 
-    // Prefer nodes with degree 1 or 2 for clean grid extension
-    groundNodes.sort((a, b) => {
+    // Mix low-degree inner nodes + outer frontier nodes so AI keeps expanding outward into new districts
+    const byInner = [...groundNodes].sort((a, b) => {
       const da = world.roads.getConnectedSegments(a.id).length;
       const db = world.roads.getConnectedSegments(b.id).length;
       if (da !== db) return da - db;
       return Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z);
     });
+    const byFrontier = [...groundNodes].sort((a, b) => {
+      const da = world.roads.getConnectedSegments(a.id).length;
+      const db = world.roads.getConnectedSegments(b.id).length;
+      if (da !== db) return da - db;
+      return Math.hypot(b.x, b.z) - Math.hypot(a.x, a.z);
+    });
+    const candidateNodes: typeof groundNodes = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < Math.min(10, byInner.length); i++) {
+      if (!seenIds.has(byInner[i].id)) {
+        seenIds.add(byInner[i].id);
+        candidateNodes.push(byInner[i]);
+      }
+      if (i < byFrontier.length && !seenIds.has(byFrontier[i].id)) {
+        seenIds.add(byFrontier[i].id);
+        candidateNodes.push(byFrontier[i]);
+      }
+    }
 
     const angles = [
       0,
@@ -819,8 +861,8 @@ export class CityAIAgent {
     ];
     const lengths = [32, 24, 18];
 
-    for (let idx = 0; idx < Math.min(10, groundNodes.length); idx++) {
-      const node = groundNodes[idx];
+    for (let idx = 0; idx < candidateNodes.length; idx++) {
+      const node = candidateNodes[idx];
       const start: Vec2 = { x: node.x, z: node.z };
       const connected = world.roads.getConnectedSegments(node.id);
       if (connected.length >= 4) continue;
@@ -853,6 +895,12 @@ export class CityAIAgent {
           }
 
           const control: Vec2 = { x: (start.x + end.x) * 0.5, z: (start.z + end.z) * 0.5 };
+          if (
+            this.isTooCloseToVolcano(world, end.x, end.z, 8) ||
+            this.isTooCloseToVolcano(world, control.x, control.z, 8)
+          ) {
+            continue;
+          }
 
           let check = world.roads.validateDraft(start, control, end, roadType, world.terrain, budget);
           if (
@@ -942,7 +990,9 @@ export class CityAIAgent {
     candidates.sort((a, b) => b.weight - a.weight);
 
     const chosenZone = candidates[0].weight > 0.06 ? candidates[0].zone : 'residential';
-    const emptyLots = Array.from(world.zones.lots.values()).filter((l) => l.zone === 'none');
+    const emptyLots = Array.from(world.zones.lots.values()).filter(
+      (l) => l.zone === 'none' && !this.isTooCloseToVolcano(world, l.x, l.z, 8),
+    );
     if (emptyLots.length === 0) return false;
 
     // Score lots to separate industrial from residential nicely

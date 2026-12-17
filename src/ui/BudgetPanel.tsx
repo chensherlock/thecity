@@ -57,6 +57,7 @@ export function BudgetPanel() {
         </button>
       </div>
 
+
       {/* Utilities */}
       <div className="mb-3 space-y-2 rounded-xl bg-stone-800/70 p-2.5 text-xs">
         <div>
@@ -144,7 +145,11 @@ export function BudgetPanel() {
       {/* Ledger Summary */}
       <div className="space-y-1.5 border-t border-stone-700/70 pt-2.5 text-xs">
         <div className="flex items-center justify-between text-stone-300">
-          <span>總稅收收入</span>
+          <span title="每 1.45 名居民估算一名勞動人口，僅計入有往返路線的就業配對">已就業 / 總職位</span>
+          <span className="font-mono tabular-nums">{budget.filledJobs} / {budget.totalJobs}</span>
+        </div>
+        <div className="flex items-center justify-between text-stone-300">
+          <span>總收入</span>
           <span className="font-mono tabular-nums text-emerald-300">+${budget.totalIncome}</span>
         </div>
         <div className="flex items-center justify-between text-stone-300">

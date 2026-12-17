@@ -126,7 +126,7 @@ describe('Cheat Mode, Pedestrians, and Spatial Power/Water Shortages', () => {
 
     // Place power & water ONLY in District A (wind 95m reach, water tower 115m reach -> won't reach x=+130)
     expect(world.placeService({ x: -120, z: -15 }, 'power').ok).toBe(true);
-    expect(world.placeService({ x: -100, z: -15 }, 'water').ok).toBe(true);
+    expect(world.placeService({ x: -100, z: -15 }, 'moisture_collector').ok).toBe(true);
 
     // District A buildings should be powered & watered; District B buildings should be unpowered & unwatered
     let districtAPowered = 0;
@@ -157,7 +157,7 @@ describe('Cheat Mode, Pedestrians, and Spatial Power/Water Shortages', () => {
 
     // Place power & water in District B -> shortages drop to 0
     expect(world.placeService({ x: 120, z: -15 }, 'power').ok).toBe(true);
-    expect(world.placeService({ x: 140, z: -15 }, 'water').ok).toBe(true);
+    expect(world.placeService({ x: 140, z: -15 }, 'moisture_collector').ok).toBe(true);
     expect(world.services.utilities.unpoweredCount).toBe(0);
     expect(world.services.utilities.unwateredCount).toBe(0);
   });

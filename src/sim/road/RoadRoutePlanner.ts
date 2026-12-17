@@ -1,6 +1,6 @@
 import type { TerrainData } from '../TerrainData';
 import { approxQuadBezierLength, evalQuadBezier } from './BezierMath';
-import { isGroundRoadType, isTunnelRoadType } from './RoadElevation';
+import { isGroundRoadType } from './RoadElevation';
 import type { RoadGraph } from './RoadGraph';
 import { ROAD_SPECS, type RoadType, type Vec2 } from './RoadTypes';
 
@@ -403,40 +403,6 @@ export function planRoadRouteSuggestions(
         affordable: totalCost <= treasury,
         summary: `${segs.length} 段依地形繞行`,
       });
-    }
-  }
-
-  // Strategy C: Mountain tunnel / Underground tunnel alternative for surface roads
-  if (isGroundRoadType(requestedType) && !isTunnelRoadType(requestedType) && dist >= 18) {
-    const mid = { x: (start.x + targetEnd.x) * 0.5, z: (start.z + targetEnd.z) * 0.5 };
-    const mtnSeg = validateSegment(start, mid, targetEnd, 'road_mountain_tunnel', roads, terrain, 0);
-    if (mtnSeg) {
-      rawOptions.push({
-        id: 'mountain_tunnel',
-        kind: 'mountain_tunnel',
-        label: '改建穿山隧道',
-        tag: '穿山',
-        segments: [mtnSeg],
-        totalLength: mtnSeg.length,
-        totalCost: mtnSeg.cost,
-        affordable: mtnSeg.cost <= treasury,
-        summary: '直線貫穿山體縮短里程',
-      });
-    } else {
-      const undSeg = validateSegment(start, mid, targetEnd, 'road_tunnel', roads, terrain, 0);
-      if (undSeg) {
-        rawOptions.push({
-          id: 'underground_tunnel',
-          kind: 'underground_tunnel',
-          label: '改建地下隧道',
-          tag: '隧道',
-          segments: [undSeg],
-          totalLength: undSeg.length,
-          totalCost: undSeg.cost,
-          affordable: undSeg.cost <= treasury,
-          summary: '地底穿越陡坡與水路',
-        });
-      }
     }
   }
 

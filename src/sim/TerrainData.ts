@@ -1,5 +1,13 @@
-export type TerrainPreset = 'valley' | 'plains' | 'island' | 'hills';
-export type TerrainBiome = 'temperate' | 'tropical' | 'arid' | 'alpine' | 'polar';
+export type TerrainPreset =
+  | 'valley'
+  | 'plains'
+  | 'island'
+  | 'hills'
+  | 'plateau'
+  | 'desert'
+  | 'volcano'
+  | 'canyon';
+export type TerrainBiome = 'temperate' | 'tropical' | 'arid' | 'alpine' | 'polar' | 'volcanic';
 export type MapSizeOption = 240 | 320 | 440;
 export type TerraformMode = 'raise' | 'lower' | 'flatten' | 'water' | 'smooth';
 export type TerraformBrushSize = 'sm' | 'md' | 'lg';
@@ -10,6 +18,7 @@ export const BIOME_LABELS: Record<TerrainBiome, string> = {
   arid: '乾燥沙丘',
   alpine: '高山林地',
   polar: '極地苔原',
+  volcanic: '火山熔岩',
 };
 
 export function inferBiomeFromPreset(preset: TerrainPreset): TerrainBiome {
@@ -17,7 +26,13 @@ export function inferBiomeFromPreset(preset: TerrainPreset): TerrainBiome {
     case 'island':
       return 'tropical';
     case 'hills':
+    case 'plateau':
       return 'alpine';
+    case 'desert':
+    case 'canyon':
+      return 'arid';
+    case 'volcano':
+      return 'volcanic';
     case 'valley':
     case 'plains':
     default:
@@ -107,6 +122,30 @@ export const TERRAIN_PRESETS: TerrainPresetMeta[] = [
     subtitle: '連綿山脊稜線與高山湖泊',
     defaultCityName: '松風山谷',
   },
+  {
+    id: 'plateau',
+    label: '高原',
+    subtitle: '層疊階地高原與高山溪谷',
+    defaultCityName: '雲端高原',
+  },
+  {
+    id: 'desert',
+    label: '沙漠',
+    subtitle: '風蝕沙丘、岩漠台地與翠綠沙漠綠洲',
+    defaultCityName: '金沙古城',
+  },
+  {
+    id: 'volcano',
+    label: '火山',
+    subtitle: '玄武岩活火山與間歇熔岩噴發',
+    defaultCityName: '赤焰火山城',
+  },
+  {
+    id: 'canyon',
+    label: '峽谷',
+    subtitle: '赤岩深切峽谷與奔騰河道',
+    defaultCityName: '赤壁峽谷',
+  },
 ];
 
 export interface MapSizeMeta {
@@ -150,6 +189,8 @@ export class TerrainData {
   public readonly gridCols: number;
   public biome: TerrainBiome;
   public isRealWorld = false;
+  public volcanoPeak: { x: number; y: number; z: number } | null = null;
+  public oasisCenter: { x: number; z: number; radius: number } | null = null;
   public version = 0;
 
   private readonly perm: Uint8Array;
@@ -234,6 +275,10 @@ export class TerrainData {
     this.heightGrid = new Float32Array(totalCells);
 
     this.bakeInitialTerrain();
+  }
+
+  public clone(): TerrainData {
+    return Object.assign(Object.create(TerrainData.prototype), structuredClone(this));
   }
 
   private fade(t: number): number {
@@ -322,6 +367,20 @@ export class TerrainData {
     const scale = this.halfSize / 160;
     const step = this.size / this.gridSegments;
 
+    if (this.preset === 'desert') {
+      const oasisRx = -38 * scale;
+      const oasisRz = 30 * scale;
+      const ox = oasisRx * this.strikeCos - oasisRz * this.strikeSin;
+      const oz = oasisRx * this.strikeSin + oasisRz * this.strikeCos;
+      this.oasisCenter = {
+        x: clamp(ox, -this.halfSize + 36, this.halfSize - 36),
+        z: clamp(oz, -this.halfSize + 36, this.halfSize - 36),
+        radius: 19 * scale,
+      };
+    } else {
+      this.oasisCenter = null;
+    }
+
     for (let gz = 0; gz < this.gridCols; gz++) {
       const z = -this.halfSize + gz * step;
       for (let gx = 0; gx < this.gridCols; gx++) {
@@ -333,6 +392,14 @@ export class TerrainData {
           h = this.sampleIsland(x, z, scale);
         } else if (this.preset === 'hills') {
           h = this.sampleHills(x, z, scale);
+        } else if (this.preset === 'plateau') {
+          h = this.samplePlateau(x, z, scale);
+        } else if (this.preset === 'desert') {
+          h = this.sampleDesert(x, z, scale);
+        } else if (this.preset === 'volcano') {
+          h = this.sampleVolcano(x, z, scale);
+        } else if (this.preset === 'canyon') {
+          h = this.sampleCanyon(x, z, scale);
         } else {
           h = this.sampleValley(x, z, scale);
         }
@@ -345,7 +412,8 @@ export class TerrainData {
         const clearT = clamp(1 - startDist / (30 * scale), 0, 1);
         if (clearT > 0) {
           const blend = this.smoothstep(clearT) * 0.78;
-          const targetStartH = clamp(h, 1.8, 3.2);
+          const targetStartH =
+            this.preset === 'plateau' ? clamp(h, 11.4, 13.4) : clamp(h, 1.8, 3.2);
           h = h + (targetStartH - h) * blend;
         }
 
@@ -354,30 +422,48 @@ export class TerrainData {
     }
 
     // Guarantee at least one visible water body exists even on extreme random seeds
-    let hasWater = false;
-    for (let i = 0; i < this.baseHeightGrid.length; i++) {
-      if (this.baseHeightGrid[i] <= this.waterLevel - 0.5) {
-        hasWater = true;
-        break;
+    // (except pure arid deserts, which intentionally have no river)
+    if (this.preset !== 'desert') {
+      let hasWater = false;
+      for (let i = 0; i < this.baseHeightGrid.length; i++) {
+        if (this.baseHeightGrid[i] <= this.waterLevel - 0.5) {
+          hasWater = true;
+          break;
+        }
       }
-    }
-    if (!hasWater) {
-      for (let gz = 0; gz < this.gridCols; gz++) {
-        const z = -this.halfSize + gz * step;
-        for (let gx = 0; gx < this.gridCols; gx++) {
-          const x = -this.halfSize + gx * step;
-          const riverX = this.getRiverCenterX(z);
-          const d = Math.abs(x - riverX);
-          if (d < 20) {
-            const t = this.smoothstep(clamp(d / 20, 0, 1));
-            const idx = gz * this.gridCols + gx;
-            this.baseHeightGrid[idx] = -2.8 + (this.baseHeightGrid[idx] + 2.8) * t;
+      if (!hasWater) {
+        for (let gz = 0; gz < this.gridCols; gz++) {
+          const z = -this.halfSize + gz * step;
+          for (let gx = 0; gx < this.gridCols; gx++) {
+            const x = -this.halfSize + gx * step;
+            const riverX = this.getRiverCenterX(z);
+            const d = Math.abs(x - riverX);
+            if (d < 20) {
+              const t = this.smoothstep(clamp(d / 20, 0, 1));
+              const idx = gz * this.gridCols + gx;
+              this.baseHeightGrid[idx] = -2.8 + (this.baseHeightGrid[idx] + 2.8) * t;
+            }
           }
         }
       }
     }
 
     this.heightGrid.set(this.baseHeightGrid);
+
+    if (this.preset === 'volcano') {
+      // Find exact world-space volcano crater center by inverse-rotating (peakX, peakZ)
+      const peakRx = 58 * scale;
+      const peakRz = -48 * scale;
+      const wx = peakRx * this.strikeCos - peakRz * this.strikeSin;
+      const wz = peakRx * this.strikeSin + peakRz * this.strikeCos;
+      this.volcanoPeak = {
+        x: clamp(wx, -this.halfSize + 16, this.halfSize - 16),
+        y: this.getHeightAt(wx, wz),
+        z: clamp(wz, -this.halfSize + 16, this.halfSize - 16),
+      };
+    } else {
+      this.volcanoPeak = null;
+    }
   }
 
   private sampleValley(x: number, z: number, scale: number): number {
@@ -479,9 +565,14 @@ export class TerrainData {
       return clamp(-3.4 + landScore * 3.0, -5.0, -0.35);
     }
 
-    const shoreRise = this.smoothstep(clamp(landScore / 0.22, 0, 1));
-    const inlandHeight = 1.65 + shoreRise * 1.4 + Math.max(0, landScore - 0.18) * (4.5 + ridgeSpines * 7.5);
-    return -1.4 + (inlandHeight + 1.4) * shoreRise;
+    const beachRise = this.smoothstep(clamp(landScore / 0.34, 0, 1));
+    const inlandRise = this.smoothstep(clamp((landScore - 0.14) / 0.28, 0, 1));
+    const inlandHeight =
+      0.85 +
+      beachRise * 0.95 +
+      inlandRise * 1.45 +
+      Math.max(0, landScore - 0.22) * (4.5 + ridgeSpines * 7.5);
+    return -1.1 + (inlandHeight + 1.1) * beachRise;
   }
 
   private sampleHills(x: number, z: number, scale: number): number {
@@ -522,6 +613,170 @@ export class TerrainData {
     }
 
     return height;
+  }
+
+  private samplePlateau(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 26 * scale, 0.011);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    // Towering stepped highland plateau with broad high tableland (~12-14m) & upper mesas (~19-21m)
+    const macro = this.fbm(w.x * 0.009, w.z * 0.009, 4);
+    const upperShelf = this.smoothstep(clamp((rx - 36 * scale) / (34 * scale), 0, 1));
+    const lowerBasin = this.smoothstep(clamp((-rx - 46 * scale) / (30 * scale), 0, 1));
+
+    const rawElev = 12.6 + upperShelf * 7.4 - lowerBasin * 9.8 + macro * 2.2;
+    // Quantize softly into steep geological plateau terraces
+    const stepSize = 4.2;
+    const stepIdx = Math.floor(rawElev / stepSize);
+    const frac = rawElev / stepSize - stepIdx;
+    const terraced = (stepIdx + this.smoothstep(clamp((frac - 0.22) / 0.56, 0, 1))) * stepSize;
+
+    const surfaceDetail = this.fbm(w.x * 0.025, w.z * 0.025, 3) * 0.42;
+    let height = terraced + surfaceDetail;
+
+    // Carve an alpine gorge & river far below the plateau escarpment
+    const gorgeCenter = -74 * scale + Math.sin(rz * 0.018 + this.riverPhase1) * 16 * scale;
+    const distToGorge = Math.abs(rx - gorgeCenter);
+    const gorgeHalfW = 12 * scale;
+    const gorgeBank = 16 * scale;
+    if (distToGorge < gorgeHalfW + gorgeBank) {
+      const t = clamp((distToGorge - gorgeHalfW * 0.5) / (gorgeHalfW * 0.5 + gorgeBank), 0, 1);
+      const smooth = this.smoothstep(t);
+      const bed = -2.9;
+      height = bed + (height - bed) * smooth;
+    }
+
+    return height;
+  }
+
+  private sampleDesert(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 28 * scale, 0.012);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    // Pure arid desert: wind-carved longitudinal sand dunes + dry mesas, NO river
+    const duneWave = Math.sin(rx * 0.048 + this.fbm(w.x * 0.016, w.z * 0.016, 3) * 3.4);
+    const duneCrest = Math.pow(1 - Math.abs(duneWave), 1.45);
+    const largeUndulation = this.fbm(w.x * 0.008, w.z * 0.008, 4) * 3.2;
+
+    // Scattered flat-topped desert mesas near map edges
+    const edgeDist = Math.hypot(rx * 0.85, rz * 0.95) / (this.halfSize * 0.95);
+    const mesaNoise = this.fbm(w.x * 0.014 + 7.2, w.z * 0.014 - 4.1, 3);
+    const mesaMask = this.smoothstep(clamp((edgeDist - 0.5 + mesaNoise * 0.35) / 0.24, 0, 1));
+    const mesaHeight = mesaMask * (6.8 + this.ridgedFbm(w.x * 0.02, w.z * 0.02, 3) * 3.6);
+
+    let h = Math.max(1.1, 2.35 + duneCrest * 3.8 + largeUndulation * 0.65 + mesaHeight);
+
+    // Carve a natural desert oasis lagoon + fertile shoreline ring
+    if (this.oasisCenter) {
+      const dx = x - this.oasisCenter.x;
+      const dz = z - this.oasisCenter.z;
+      const ang = Math.atan2(dz, dx);
+      const shapeWarp = 1 + Math.sin(ang * 2 + this.riverPhase1) * 0.16 + Math.cos(ang * 3) * 0.08;
+      const effR = Math.hypot(dx, dz) / (this.oasisCenter.radius * shapeWarp);
+      if (effR < 2.1) {
+        const shoreT = this.smoothstep(clamp((effR - 0.82) / 1.28, 0, 1));
+        const bankH = this.waterLevel + 0.92;
+        h = bankH + (h - bankH) * shoreT;
+      }
+      if (effR < 0.92) {
+        const poolT = 1 - this.smoothstep(clamp(effR / 0.92, 0, 1));
+        const lagoonDepth = this.waterLevel - 2.15;
+        h = h + (lagoonDepth - h) * Math.pow(poolT, 0.85);
+      }
+    }
+
+    return h;
+  }
+
+  private sampleVolcano(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 22 * scale, 0.013);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    // Volcanic island coastal falloff with gentle sandy shoreline shelf
+    const edgeR = Math.hypot(rx * 0.9, rz * 0.95) / (this.halfSize * 0.92);
+    const coastNoise = this.fbm(w.x * 0.013, w.z * 0.013, 4) * 0.32;
+    const islandScore = 1.06 - Math.pow(edgeR, 1.85) + coastNoise;
+
+    let height: number;
+    if (islandScore <= 0) {
+      height = clamp(-3.6 + islandScore * 2.8, -5.2, -0.35);
+    } else {
+      const beach = this.smoothstep(clamp(islandScore / 0.34, 0, 1));
+      const inland = this.smoothstep(clamp((islandScore - 0.14) / 0.28, 0, 1));
+      height = -1.2 + (2.1 * beach + (1.7 + this.fbm(w.x * 0.018, w.z * 0.018, 4) * 1.5) * inland);
+    }
+
+    // Offset towering stratovolcano cone with a deep central caldera crater
+    const peakX = 58 * scale;
+    const peakZ = -48 * scale;
+    const dx = rx - peakX;
+    const dz = rz - peakZ;
+    const distPeak = Math.hypot(dx, dz);
+    const coneRadius = 86 * scale;
+
+    if (distPeak < coneRadius) {
+      const radialAngle = Math.atan2(dz, dx);
+      const gullies =
+        Math.sin(radialAngle * 9 + this.riverPhase1) * 0.45 +
+        this.ridgedFbm(w.x * 0.024, w.z * 0.024, 3) * 1.4;
+      const t = 1 - distPeak / coneRadius;
+      const cone = Math.pow(t, 1.45) * (21.5 + gullies * 1.8);
+
+      // Carve caldera bowl inside the summit rim
+      const craterR = 17 * scale;
+      let calderaCut = 0;
+      if (distPeak < craterR) {
+        const ct = 1 - distPeak / craterR;
+        calderaCut = Math.pow(ct, 1.6) * 8.5;
+      }
+      height = Math.max(height, 1.6) + cone - calderaCut;
+    }
+
+    return height;
+  }
+
+  private sampleCanyon(x: number, z: number, scale: number): number {
+    const w = this.domainWarp(x, z, 20 * scale, 0.012);
+    const rx = w.x * this.strikeCos + w.z * this.strikeSin;
+    const rz = -w.x * this.strikeSin + w.z * this.strikeCos;
+
+    // Winding main canyon corridor passing offset from center so starter bench sits beside the river
+    const canyonCenter =
+      36 * scale +
+      Math.sin(rz * 0.017 + this.riverPhase1) * 26 * scale +
+      Math.cos(rz * 0.009 + this.riverPhase2) * 12 * scale;
+    const distToCanyon = Math.abs(rx - canyonCenter);
+
+    const riverHalfW = 10.5 * Math.min(1.2, Math.max(0.85, scale));
+    const benchW = 28 * scale;
+    const wallSpan = 34 * scale;
+
+    // Stratified red-rock canyon rim plateau
+    const rimNoise = this.fbm(w.x * 0.012, w.z * 0.012, 4) * 2.8 + this.ridgedFbm(w.x * 0.02, w.z * 0.02, 3) * 2.2;
+    const rimHeight = 14.5 + rimNoise;
+
+    if (distToCanyon < riverHalfW) {
+      const rt = clamp(distToCanyon / riverHalfW, 0, 1);
+      return -3.4 + this.smoothstep(rt) * 3.1;
+    }
+
+    if (distToCanyon < riverHalfW + benchW) {
+      const bt = clamp((distToCanyon - riverHalfW) / benchW, 0, 1);
+      const benchDetail = this.fbm(w.x * 0.024, w.z * 0.024, 3) * 0.65;
+      return -0.3 + this.smoothstep(bt) * 3.1 + benchDetail;
+    }
+
+    // Steep stepped sandstone walls climbing up to the high canyon rim
+    const wt = clamp((distToCanyon - (riverHalfW + benchW)) / wallSpan, 0, 1);
+    const stepped =
+      wt * 0.65 +
+      (Math.floor(wt * 3) + this.smoothstep(clamp((wt * 3 - Math.floor(wt * 3) - 0.15) / 0.7, 0, 1))) /
+        3 *
+        0.35;
+    return 2.8 + (rimHeight - 2.8) * this.smoothstep(stepped);
   }
 
   /**
@@ -648,8 +903,8 @@ export class TerrainData {
     if (samples.length === 0) return false;
 
     const step = this.size / this.gridSegments;
-    const innerR = halfWidth + 0.85;
-    const outerR = halfWidth + 3.4;
+    const innerR = halfWidth + 1.35;
+    const outerR = halfWidth + 3.8;
     const outerRSq = outerR * outerR;
     const minDryH = this.waterLevel + 0.35;
     let changed = false;
@@ -718,7 +973,7 @@ export class TerrainData {
         }
 
         if (!found) continue;
-        const targetH = Math.max(minDryH, bestDeckY - 0.16);
+        const targetH = Math.max(minDryH, bestDeckY - 0.24);
         if (prev <= targetH) continue;
 
         const d = Math.sqrt(bestDistSq);
@@ -730,6 +985,69 @@ export class TerrainData {
           const w = 1 - this.smoothstep(t);
           const blended = prev + (targetH - prev) * w;
           next = Math.max(minDryH, blended);
+        }
+
+        if (prev - next > 1e-4) {
+          this.heightGrid[idx] = next;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      this.version += 1;
+    }
+    return changed;
+  }
+
+  /**
+   * Grades terrain vertices beneath a building footprint so sloped grass never pokes through
+   * the building base, while preserving underwater cells.
+   */
+  public gradeBuildingFootprint(
+    cx: number,
+    cz: number,
+    radius: number,
+    baseY: number,
+  ): boolean {
+    const step = this.size / this.gridSegments;
+    const innerR = Math.max(2.5, radius + 0.65);
+    const outerR = innerR + 2.6;
+    const outerRSq = outerR * outerR;
+    const minDryH = this.waterLevel + 0.25;
+    const targetH = Math.max(minDryH, baseY - 0.08);
+    let changed = false;
+
+    const minGx = Math.max(2, Math.floor(((cx - outerR + this.halfSize) / this.size) * this.gridSegments));
+    const maxGx = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((cx + outerR + this.halfSize) / this.size) * this.gridSegments),
+    );
+    const minGz = Math.max(2, Math.floor(((cz - outerR + this.halfSize) / this.size) * this.gridSegments));
+    const maxGz = Math.min(
+      this.gridSegments - 2,
+      Math.ceil(((cz + outerR + this.halfSize) / this.size) * this.gridSegments),
+    );
+
+    for (let gz = minGz; gz <= maxGz; gz++) {
+      const wz = -this.halfSize + gz * step;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const wx = -this.halfSize + gx * step;
+        const idx = gz * this.gridCols + gx;
+        const prev = this.heightGrid[idx];
+        if (prev <= targetH || prev <= minDryH) continue;
+
+        const dSq = (wx - cx) * (wx - cx) + (wz - cz) * (wz - cz);
+        if (dSq > outerRSq) continue;
+
+        const d = Math.sqrt(dSq);
+        let next = prev;
+        if (d <= innerR) {
+          next = targetH;
+        } else {
+          const t = clamp((d - innerR) / (outerR - innerR), 0, 1);
+          const w = 1 - this.smoothstep(t);
+          next = Math.max(minDryH, prev + (targetH - prev) * w);
         }
 
         if (prev - next > 1e-4) {
@@ -828,12 +1146,57 @@ export class TerrainData {
     return Math.hypot(dx, dz);
   }
 
+  public getOasisFactor(x: number, z: number): number {
+    if (this.preset !== 'desert' || !this.oasisCenter) return 0;
+    const dx = x - this.oasisCenter.x;
+    const dz = z - this.oasisCenter.z;
+    const ang = Math.atan2(dz, dx);
+    const shapeWarp = 1 + Math.sin(ang * 2 + this.riverPhase1) * 0.16 + Math.cos(ang * 3) * 0.08;
+    const effR = Math.hypot(dx, dz) / (this.oasisCenter.radius * shapeWarp);
+    if (effR >= 2.15) return 0;
+    if (effR <= 1.25) return 1;
+    return 1 - this.smoothstep(clamp((effR - 1.25) / 0.9, 0, 1));
+  }
+
+  public getVolcanoCraterRadius(): number {
+    if (this.preset !== 'volcano' || !this.volcanoPeak) return 0;
+    return 22 * (this.halfSize / 160);
+  }
+
+  /**
+   * Full volcano no-build radius spanning from the summit crater down to the foot of the volcano.
+   * Blocks both player and AI Mayor from constructing buildings or roads on the volcano flanks.
+   */
+  public getVolcanoNoBuildRadius(): number {
+    if (this.preset !== 'volcano' || !this.volcanoPeak) return 0;
+    return 64 * (this.halfSize / 160);
+  }
+
+  public isInVolcanoCrater(x: number, z: number, extraMargin = 0): boolean {
+    if (this.preset !== 'volcano' || !this.volcanoPeak) return false;
+    const r = this.getVolcanoCraterRadius() + extraMargin;
+    const dx = x - this.volcanoPeak.x;
+    const dz = z - this.volcanoPeak.z;
+    return dx * dx + dz * dz <= r * r;
+  }
+
+  public isInVolcanoNoBuildZone(x: number, z: number, extraMargin = 0): boolean {
+    if (this.preset !== 'volcano' || !this.volcanoPeak) return false;
+    const r = this.getVolcanoNoBuildRadius() + extraMargin;
+    const dx = x - this.volcanoPeak.x;
+    const dz = z - this.volcanoPeak.z;
+    return dx * dx + dz * dz <= r * r;
+  }
+
   public isBuildable(x: number, z: number): boolean {
-    if (Math.abs(x) > this.halfSize - 12 || Math.abs(z) > this.halfSize - 12) {
+    if (Math.abs(x) > this.halfSize - 10 || Math.abs(z) > this.halfSize - 10) {
+      return false;
+    }
+    if (this.isInVolcanoNoBuildZone(x, z, 2)) {
       return false;
     }
     const h = this.getHeightAt(x, z);
-    if (h < this.waterLevel + 0.65) return false;
-    return this.getSlopeAt(x, z) < 0.28;
+    if (h < this.waterLevel + 0.38) return false;
+    return this.getSlopeAt(x, z) < 0.42;
   }
 }
